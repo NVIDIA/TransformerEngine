@@ -56,6 +56,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 
 from . import cpp_extensions as tex
 from .cpp_extensions.activation import ActivationParams
+from .cpp_extensions import ep_overlap as tex_ep_overlap
 from .cpp_extensions.misc import jax_dtype_to_te_dtype
 from .quantize import (
     GroupedScaledTensor1x,
@@ -657,6 +658,8 @@ class _Ctx:
     aux_saved_scores: Any = None
     # Caller-supplied routing only: dtype of the routing_weights cotangent.
     routing_weights_dtype: Any = flax.struct.field(pytree_node=False, default=None)
+    # EP/GEMM overlap path only: per-device residuals of the fused calls (see _ep_overlap_fwd).
+    overlap: Any = None
 
 
 # =============================================================================
@@ -1450,6 +1453,7 @@ def _moe_fwd_rule(
     use_cudnn_fusion: bool = True,
     cudnn_native_weight_layout: Optional[bool] = None,
     act_params: ActivationParams = ActivationParams(),
+    use_ep_overlap: bool = False,
 ):
     """Forward: [gate -> route ->] ep_dispatch -> FFN -> ep_combine.
 
@@ -1692,6 +1696,72 @@ def _moe_fwd_rule(
         topk_idx_3d = jax.lax.with_sharding_constraint(topk_idx_3d, NamedSharding(mesh, ep3_spec))
         topk_w_3d = jax.lax.with_sharding_constraint(topk_w_3d, NamedSharding(mesh, ep3_spec))
 
+        if use_ep_overlap:
+            cfg = tex.EpLayerConfig(
+                top_k=K,
+                dispatch_output_per_expert_alignment=dispatch_alignment,
+                topk_idx_dtype=int(jax_dtype_to_te_dtype(topk_idx_3d.dtype)),
+            )
+            output, total_recv_tokens, recv_topk_weights, handle_mem, overlap_res = _ep_overlap_fwd(
+                x,
+                topk_idx_3d,
+                topk_w_3d,
+                wi,
+                wo,
+                mesh=mesh,
+                batch_axes=batch_pspec_axis,
+                ep_axis=ep_axis,
+                cfg=cfg,
+                recv_pr=recv_pr,
+                native_layout=cudnn_native_weight_layout,
+                fc2_native_layout=use_ep_overlap == _EP_OVERLAP_FC2_NATIVE,
+                mxfp8=_ep_overlap_recipe(quantizer_sets, dispatch_quantizer)[0],
+                quantizer_sets=quantizer_sets,
+                quant_gather_axis=(
+                    _ep_overlap_quant_gather_axis(mesh_resource, wi_kernel_axes, wo_kernel_axes)
+                    if quant_before_fsdp_ag
+                    else None
+                ),
+                dispatch_checkpoint_name=dispatch_checkpoint_name,
+                fc1_checkpoint_names=(wi_0_checkpoint_name, wi_1_checkpoint_name),
+            )
+            output = with_sharding_constraint_by_logical_axes(output, input_axes)
+            ctx = _Ctx(
+                x=x,
+                router=router,
+                logits_2d=logits_2d,
+                saved_scores=saved_scores,
+                routing_map=routing_map,
+                selected_experts=selected_experts,
+                cfg=cfg,
+                handle_mem=handle_mem,
+                recv_topk_weights=recv_topk_weights,
+                casted_sorted_x_lhs_trans=None,
+                casted_wi_rhs_trans=None,
+                gate_proj_out=None,
+                up_proj_out=None,
+                casted_intermediate_lhs_trans=None,
+                casted_wo_rhs_trans=None,
+                expert_outputs=None,
+                local_group_sizes=None,
+                quantizer_sets=quantizer_sets,
+                aux_tokens_per_expert=aux_tokens_per_expert,
+                aux_saved_scores=aux_saved_scores,
+                routing_weights_dtype=(
+                    None if router is not None else router_info.routing_weights.dtype
+                ),
+                overlap=overlap_res,
+            )
+            static = {
+                "has_bias": False,
+                "x_shape": x.shape,
+                "recv_pr": recv_pr,
+                "cudnn_native_weight_layout": cudnn_native_weight_layout,
+                "fc2_native_layout": use_ep_overlap == _EP_OVERLAP_FC2_NATIVE,
+                "mxfp8": _ep_overlap_recipe(quantizer_sets, dispatch_quantizer)[0],
+            }
+            return (output, aux_loss, total_recv_tokens, expert_counts), (ctx, static)
+
         # ---------------- TE EP dispatch (global view) ----------------
         cfg = tex.EpLayerConfig(
             top_k=K,
@@ -1902,6 +1972,7 @@ def _moe_bwd_rule(
     use_cudnn_fusion,
     cudnn_native_weight_layout,
     act_params,
+    use_ep_overlap,
     residuals,
     cotangents,
 ):
@@ -1919,6 +1990,7 @@ def _moe_bwd_rule(
             quant_before_fsdp_ag,
             use_cudnn_fusion,
             cudnn_native_weight_layout,
+            use_ep_overlap,
         )  # captured / unused in bwd
         from jax.experimental.shard_map import shard_map
 
@@ -1944,143 +2016,161 @@ def _moe_bwd_rule(
         ep2_spec = P(batch_pspec_axis, None)
         out_partition_spec = (batch_pspec_axis, None, None)
 
-        # ---------------- Combine bwd (global view) ----------------
-        d_output = jax.lax.with_sharding_constraint(d_output, NamedSharding(mesh, ep3_spec))
-        grad_pre_combine = tex.ep_combine_bwd(ctx.cfg, ctx.handle_mem, d_output, recv_pr)
-        grad_pre_combine = jax.lax.with_sharding_constraint(
-            grad_pre_combine, NamedSharding(mesh, ep3_spec)
-        )
-        if apply_topk_weights_early:
-            # combine_fwd consumed already-weighted expert_outputs; the recv_w
-            # cotangent flows through the early-weighting step inside the FFN bwd.
-            d_expert_outputs = grad_pre_combine
-            d_recv_w_from_combine = jnp.zeros_like(ctx.recv_topk_weights)
-        else:
-            w = ctx.recv_topk_weights[..., None].astype(grad_pre_combine.dtype)
-            d_expert_outputs = grad_pre_combine * w
-            d_recv_w_from_combine = (grad_pre_combine * ctx.expert_outputs).sum(axis=-1)
-            d_recv_w_from_combine = d_recv_w_from_combine.astype(ctx.recv_topk_weights.dtype)
-
-        # ---------------- FFN bwd (per-shard via shard_map) ----------------
-        kernel_spec = P(ep_axis, None, None)
-        bias_spec = P(ep_axis, None)
-        token_buffer_spec = P(batch_pspec_axis)
-        token_matrix_spec = P(batch_pspec_axis, None)
-        expert_buffer_spec = P(ep_axis)
-        residuals_specs = (
-            token_buffer_spec,
-            expert_buffer_spec,
-            token_matrix_spec,
-            token_matrix_spec,
-            token_buffer_spec,
-            expert_buffer_spec,
-            ep2_spec,
-        )
-        bwd_in_specs = (ep3_spec, *residuals_specs, ep2_spec)
-        bwd_in_args = [
-            d_expert_outputs,
-            ctx.casted_sorted_x_lhs_trans,
-            ctx.casted_wi_rhs_trans,
-            ctx.gate_proj_out,
-            ctx.up_proj_out,
-            ctx.casted_intermediate_lhs_trans,
-            ctx.casted_wo_rhs_trans,
-            ctx.local_group_sizes,
-            ctx.recv_topk_weights,
-        ]
-
-        def _ffn_bwd_body(*args):
-            grads = _ffn_bwd_per_shard(
-                *args,
-                ctx.quantizer_sets,
-                activation_type=activation_type,
-                act_params=act_params,
-                apply_topk_weights_early=apply_topk_weights_early,
-                has_bias=has_bias,
-                use_cudnn_jax_fusion=use_cudnn_jax_fusion,
-                cudnn_native_weight_layout=static["cudnn_native_weight_layout"],
+        if ctx.overlap is not None:
+            d_output = jax.lax.with_sharding_constraint(d_output, NamedSharding(mesh, ep3_spec))
+            d_x_from_dispatch, d_topk_w, d_wi, d_wo = _ep_overlap_bwd(
+                d_output.astype(ctx.x.dtype),
+                ctx.handle_mem,
+                ctx.recv_topk_weights,
+                ctx.overlap,
+                mesh=mesh,
+                batch_axes=batch_pspec_axis,
+                ep_axis=ep_axis,
+                dp_axes=tuple(data_parallelism_axes),
+                cfg=ctx.cfg,
+                native_layout=static["cudnn_native_weight_layout"],
+                fc2_native_layout=static["fc2_native_layout"],
+                mxfp8=static["mxfp8"],
             )
+            d_wi_0_bias = d_wi_1_bias = d_wo_bias = None
+        else:
+            # ---------------- Combine bwd (global view) ----------------
+            d_output = jax.lax.with_sharding_constraint(d_output, NamedSharding(mesh, ep3_spec))
+            grad_pre_combine = tex.ep_combine_bwd(ctx.cfg, ctx.handle_mem, d_output, recv_pr)
+            grad_pre_combine = jax.lax.with_sharding_constraint(
+                grad_pre_combine, NamedSharding(mesh, ep3_spec)
+            )
+            if apply_topk_weights_early:
+                # combine_fwd consumed already-weighted expert_outputs; the recv_w
+                # cotangent flows through the early-weighting step inside the FFN bwd.
+                d_expert_outputs = grad_pre_combine
+                d_recv_w_from_combine = jnp.zeros_like(ctx.recv_topk_weights)
+            else:
+                w = ctx.recv_topk_weights[..., None].astype(grad_pre_combine.dtype)
+                d_expert_outputs = grad_pre_combine * w
+                d_recv_w_from_combine = (grad_pre_combine * ctx.expert_outputs).sum(axis=-1)
+                d_recv_w_from_combine = d_recv_w_from_combine.astype(ctx.recv_topk_weights.dtype)
+
+            # ---------------- FFN bwd (per-shard via shard_map) ----------------
+            kernel_spec = P(ep_axis, None, None)
+            bias_spec = P(ep_axis, None)
+            token_buffer_spec = P(batch_pspec_axis)
+            token_matrix_spec = P(batch_pspec_axis, None)
+            expert_buffer_spec = P(ep_axis)
+            residuals_specs = (
+                token_buffer_spec,
+                expert_buffer_spec,
+                token_matrix_spec,
+                token_matrix_spec,
+                token_buffer_spec,
+                expert_buffer_spec,
+                ep2_spec,
+            )
+            bwd_in_specs = (ep3_spec, *residuals_specs, ep2_spec)
+            bwd_in_args = [
+                d_expert_outputs,
+                ctx.casted_sorted_x_lhs_trans,
+                ctx.casted_wi_rhs_trans,
+                ctx.gate_proj_out,
+                ctx.up_proj_out,
+                ctx.casted_intermediate_lhs_trans,
+                ctx.casted_wo_rhs_trans,
+                ctx.local_group_sizes,
+                ctx.recv_topk_weights,
+            ]
+
+            def _ffn_bwd_body(*args):
+                grads = _ffn_bwd_per_shard(
+                    *args,
+                    ctx.quantizer_sets,
+                    activation_type=activation_type,
+                    act_params=act_params,
+                    apply_topk_weights_early=apply_topk_weights_early,
+                    has_bias=has_bias,
+                    use_cudnn_jax_fusion=use_cudnn_jax_fusion,
+                    cudnn_native_weight_layout=static["cudnn_native_weight_layout"],
+                )
+                (
+                    d_sorted_x_local,
+                    d_recv_w_local,
+                    d_wi_local,
+                    d_wo_local,
+                    d_wi_0_bias_local,
+                    d_wi_1_bias_local,
+                    d_wo_bias_local,
+                ) = grads
+                if data_parallelism_axes:
+                    dp_axes = tuple(data_parallelism_axes)
+                    d_wi_local = jax.lax.psum(d_wi_local, axis_name=dp_axes)
+                    d_wo_local = jax.lax.psum(d_wo_local, axis_name=dp_axes)
+                    if has_bias:
+                        d_wi_0_bias_local = jax.lax.psum(d_wi_0_bias_local, axis_name=dp_axes)
+                        d_wi_1_bias_local = jax.lax.psum(d_wi_1_bias_local, axis_name=dp_axes)
+                        d_wo_bias_local = jax.lax.psum(d_wo_bias_local, axis_name=dp_axes)
+                return (
+                    d_sorted_x_local,
+                    d_recv_w_local,
+                    d_wi_local,
+                    d_wo_local,
+                    d_wi_0_bias_local,
+                    d_wi_1_bias_local,
+                    d_wo_bias_local,
+                )
+
+            if has_bias:
+                bwd_out_specs = (
+                    ep3_spec,
+                    ep2_spec,
+                    kernel_spec,
+                    kernel_spec,
+                    bias_spec,
+                    bias_spec,
+                    bias_spec,
+                )
+            else:
+                bwd_out_specs = (
+                    ep3_spec,
+                    ep2_spec,
+                    kernel_spec,
+                    kernel_spec,
+                    None,
+                    None,
+                    None,
+                )
+
             (
-                d_sorted_x_local,
-                d_recv_w_local,
-                d_wi_local,
-                d_wo_local,
-                d_wi_0_bias_local,
-                d_wi_1_bias_local,
-                d_wo_bias_local,
-            ) = grads
-            if data_parallelism_axes:
-                dp_axes = tuple(data_parallelism_axes)
-                d_wi_local = jax.lax.psum(d_wi_local, axis_name=dp_axes)
-                d_wo_local = jax.lax.psum(d_wo_local, axis_name=dp_axes)
-                if has_bias:
-                    d_wi_0_bias_local = jax.lax.psum(d_wi_0_bias_local, axis_name=dp_axes)
-                    d_wi_1_bias_local = jax.lax.psum(d_wi_1_bias_local, axis_name=dp_axes)
-                    d_wo_bias_local = jax.lax.psum(d_wo_bias_local, axis_name=dp_axes)
-            return (
-                d_sorted_x_local,
-                d_recv_w_local,
-                d_wi_local,
-                d_wo_local,
-                d_wi_0_bias_local,
-                d_wi_1_bias_local,
-                d_wo_bias_local,
+                d_sorted_x,
+                d_recv_w_from_intermediate,
+                d_wi,
+                d_wo,
+                d_wi_0_bias,
+                d_wi_1_bias,
+                d_wo_bias,
+            ) = shard_map(
+                _ffn_bwd_body,
+                mesh=mesh,
+                in_specs=bwd_in_specs,
+                out_specs=bwd_out_specs,
+                check_rep=False,
+            )(
+                *bwd_in_args
             )
 
-        if has_bias:
-            bwd_out_specs = (
-                ep3_spec,
-                ep2_spec,
-                kernel_spec,
-                kernel_spec,
-                bias_spec,
-                bias_spec,
-                bias_spec,
+            d_recv_w_total = d_recv_w_from_combine + d_recv_w_from_intermediate
+
+            # ---------------- Dispatch bwd (global view) ----------------
+            d_sorted_x = jax.lax.with_sharding_constraint(d_sorted_x, NamedSharding(mesh, ep3_spec))
+            d_recv_w_total = jax.lax.with_sharding_constraint(
+                d_recv_w_total, NamedSharding(mesh, ep2_spec)
             )
-        else:
-            bwd_out_specs = (
-                ep3_spec,
-                ep2_spec,
-                kernel_spec,
-                kernel_spec,
-                None,
-                None,
-                None,
+            d_x_from_dispatch, d_topk_w = tex.ep_dispatch_bwd(
+                ctx.cfg,
+                ctx.handle_mem,
+                d_sorted_x,
+                d_recv_w_total,
+                num_local_tokens=(B, S),
+                out_partition_spec=out_partition_spec,
             )
-
-        (
-            d_sorted_x,
-            d_recv_w_from_intermediate,
-            d_wi,
-            d_wo,
-            d_wi_0_bias,
-            d_wi_1_bias,
-            d_wo_bias,
-        ) = shard_map(
-            _ffn_bwd_body,
-            mesh=mesh,
-            in_specs=bwd_in_specs,
-            out_specs=bwd_out_specs,
-            check_rep=False,
-        )(
-            *bwd_in_args
-        )
-
-        d_recv_w_total = d_recv_w_from_combine + d_recv_w_from_intermediate
-
-        # ---------------- Dispatch bwd (global view) ----------------
-        d_sorted_x = jax.lax.with_sharding_constraint(d_sorted_x, NamedSharding(mesh, ep3_spec))
-        d_recv_w_total = jax.lax.with_sharding_constraint(
-            d_recv_w_total, NamedSharding(mesh, ep2_spec)
-        )
-        d_x_from_dispatch, d_topk_w = tex.ep_dispatch_bwd(
-            ctx.cfg,
-            ctx.handle_mem,
-            d_sorted_x,
-            d_recv_w_total,
-            num_local_tokens=(B, S),
-            out_partition_spec=out_partition_spec,
-        )
 
         if router is None:
             # Caller-supplied routing: d_topk_w is the routing-weights cotangent, and
@@ -2189,11 +2279,473 @@ def _moe_aux_loss_bwd(ctx, d_aux_loss, K, num_experts, mesh, ep2_spec):
 
 
 # =============================================================================
+# EP/GEMM overlap (FusedMoE) path
+# =============================================================================
+#
+# With ``enable_ep_overlap=True`` and an eligible layer, dispatch -> FC1 -> SwiGLU -> FC2 ->
+# combine runs as two fused calls per pass (ep_gemm.h): NCCL EP dispatch overlapped with FC1 +
+# SwiGLU, and FC2 overlapped with the combine; the backward mirrors them and computes both weight
+# gradients beside the EP calls. Routing, aux loss and the gate stay exactly as in the unfused
+# path. The routing weights are applied in FC1's epilogue (act = silu(gate) * up * prob) rather
+# than to FC2's output, so outputs match the unfused path within BF16 rounding, not bitwise.
+
+_EP_OVERLAP_SM_ARCHS = (100, 103, 107)
+# Rows per expert slab the overlap GEMMs take (whole M tiles; see ep_gemm.h).
+_EP_OVERLAP_ALIGNMENT = 256
+# Static ``use_ep_overlap`` values of the custom VJP: off, on with wo [E, F, H], on with the
+# FC2 weight stored as the overlap GEMM reads it, wo [E, H, F] (``fc2_native_weight_layout``).
+_EP_OVERLAP_OFF, _EP_OVERLAP_ON, _EP_OVERLAP_FC2_NATIVE = 0, 1, 2
+
+
+def _ep_overlap_errors(
+    x,
+    router_info,
+    wi,
+    wo,
+    wi_0_bias,
+    wi_1_bias,
+    wo_bias,
+    quantizer_sets,
+    dispatch_quantizer,
+    *,
+    num_experts,
+    activation_type,
+    mesh_resource,
+    quant_before_fsdp_ag,
+    recv_capacity_per_rank,
+    use_cudnn_fusion,
+    wi_kernel_axes=(),
+    wo_kernel_axes=(),
+) -> list:
+    """Unmet requirements of the EP/GEMM overlap path for this call (empty when it can run).
+    With ``enable_ep_overlap=True``, moe() raises on any of them: there is no fallback."""
+    from transformer_engine_jax import get_device_compute_capability
+
+    errors = []
+    try:
+        capability = get_device_compute_capability(0)
+        if capability not in _EP_OVERLAP_SM_ARCHS:
+            errors.append(f"needs SM 10.0, 10.3 or 10.7, got SM{capability}")
+    except RuntimeError as exc:
+        errors.append(f"could not query GPU compute capability: {exc}")
+    if x.dtype != jnp.bfloat16:
+        errors.append(f"needs BF16 activations, got {x.dtype}")
+    if wi.dtype != jnp.bfloat16:
+        errors.append(f"needs BF16 weights, got {wi.dtype}")
+    if wo.dtype != jnp.bfloat16:
+        errors.append(f"needs BF16 weights, got wo {wo.dtype}")
+    if any(b is not None for b in (wi_0_bias, wi_1_bias, wo_bias)):
+        errors.append("FFN biases are not supported")
+    if str(activation_type).lower() != "silu":
+        errors.append(f"needs activation_type='silu' (SwiGLU), got {activation_type!r}")
+    mxfp8, mxfp8_reasons = _ep_overlap_recipe(quantizer_sets, dispatch_quantizer)
+    errors.extend(mxfp8_reasons)
+    if quant_before_fsdp_ag:
+        if not mxfp8:
+            errors.append("quant_before_fsdp_ag needs the MXFP8 recipe")
+        elif _ep_overlap_quant_gather_axis(mesh_resource, wi_kernel_axes, wo_kernel_axes) is None:
+            errors.append(
+                "quant_before_fsdp_ag needs the expert dimension of wi and wo sharded over (ep,"
+                " fsdp) (e.g. logical rule exp -> (ep, fsdp)); hidden-dim FSDP is not supported"
+            )
+    hidden = x.shape[-1]
+    if mxfp8 and hidden % 512:
+        errors.append(f"MXFP8 needs hidden_dim a multiple of 512, got {hidden}")
+    if hidden % 256:
+        errors.append(f"hidden_dim must be a multiple of 256, got {hidden}")
+    ffn = wo_ffn = None
+    if wi.ndim == 3:
+        ffn = (wi.shape[2] if wi.shape[1] == hidden else wi.shape[1]) // 2
+    if mxfp8 and (ffn is None or ffn % 256):
+        errors.append(f"MXFP8 needs ffn_hidden_size a multiple of 256, got {ffn}")
+    if ffn is None or ffn % 64:
+        errors.append(f"ffn_hidden_size must be a multiple of 64, got {ffn}")
+    del wo_ffn
+    alignment = _CUDNN_JAX_ALIGN_SIZE if use_cudnn_fusion else _ALIGN_SIZE
+    if recv_capacity_per_rank is not None and int(recv_capacity_per_rank) % 256:
+        errors.append(
+            f"recv_capacity_per_rank must be a multiple of 256, got {recv_capacity_per_rank}"
+        )
+    if alignment != _EP_OVERLAP_ALIGNMENT:
+        # The cuDNN FE grouped GEMMs have no tail-tile kernels yet: every expert slab must fill
+        # whole 256-row M tiles (ep_gemm.h; PyTorch FusedMoE takes only 256 as well).
+        errors.append(
+            f"needs an EP alignment of {_EP_OVERLAP_ALIGNMENT} (the cuDNN FE grouped GEMMs have no"
+            f" tail tiles yet), got {alignment}; use_cudnn_fusion=True selects it"
+        )
+    ep_axes = tex.ep._normalize_ep_axes(mesh_resource.ep_resource)
+    mesh = _get_mesh()
+    if mesh is None or mesh.empty or any(a not in mesh.shape for a in ep_axes):
+        errors.append("needs an active mesh with the EP axes")
+    elif num_experts % math.prod(mesh.shape[a] for a in ep_axes):
+        errors.append("num_experts must be divisible by the EP size")
+    try:
+        from .ep import ep_overlap_comm_sms, ep_overlap_group, ep_overlap_num_topk
+
+        if ep_overlap_num_topk() != _num_experts_per_tok(router_info):
+            errors.append(
+                "ep_bootstrap(num_topk=...) must equal the layer's top-k"
+                f" ({_num_experts_per_tok(router_info)}), got {ep_overlap_num_topk()}: NCCL EP"
+                " needs it for the pull-push flow whose readiness signals the GEMMs follow"
+            )
+        if ep_overlap_comm_sms() <= 0:
+            errors.append(
+                "ep_bootstrap ran without communication SMs for the overlap; pass max_num_sms > 0"
+            )
+        if not ep_overlap_group():
+            errors.append(
+                "ep_bootstrap ran without overlap=True: the EP group must know it runs the"
+                " overlapped calls (deterministic groups then fix the token order they need)"
+            )
+    except RuntimeError as exc:
+        errors.append(str(exc))
+    return errors
+
+
+def _ep_overlap_quant_gather_axis(mesh_resource, wi_kernel_axes, wo_kernel_axes):
+    """The FSDP axis for quantize-before-gather when both expert weights shard their expert
+    dimension over (ep, fsdp) and nothing else, else None."""
+    fsdp = mesh_resource.fsdp_resource
+    if fsdp is None or not nn.get_logical_axis_rules():
+        return None
+    want = (mesh_resource.ep_resource, fsdp)
+    for axes in (wi_kernel_axes, wo_kernel_axes):
+        spec = tuple(nn.logical_to_mesh_axes(axes)) if axes else ()
+        if len(spec) != 3 or spec[1:] != (None, None):
+            return None
+        first = spec[0] if isinstance(spec[0], tuple) else (spec[0],)
+        if tuple(first) != want:
+            return None
+    return fsdp
+
+
+def _ep_overlap_recipe(quantizer_sets, dispatch_quantizer):
+    """(mxfp8, reasons): BF16 when no quantizer is set, MXFP8 when every grouped-GEMM quantizer
+    is MXFP8 E4M3 (the overlap path quantizes its operands itself, in the forms ep_gemm.h needs)."""
+    quantizers = [q for qs in quantizer_sets for q in (qs.x, qs.kernel, qs.dgrad)]
+    if all(q is None for q in quantizers) and dispatch_quantizer is None:
+        return False, []
+    reasons = []
+    for q in quantizers + ([dispatch_quantizer] if dispatch_quantizer is not None else []):
+        if q is None or q.scaling_mode != ScalingMode.MXFP8_1D_SCALING:
+            reasons.append("quantized overlap needs MXFP8 (MXFP8BlockScaling) for every operand")
+            break
+        if q.q_dtype != jnp.float8_e4m3fn:
+            reasons.append(f"MXFP8 overlap needs E4M3 operands, got {q.q_dtype}")
+            break
+    return True, reasons
+
+
+def _ep_overlap_mxfp8_rows(x):
+    """Rowwise MXFP8 (compact scales) of a 2D tensor, as the overlap calls take tokens and dY."""
+    q = QuantizerFactory.create(
+        scaling_mode=ScalingMode.MXFP8_1D_SCALING,
+        q_dtype=jnp.float8_e4m3fn,
+        q_layout=QuantizeLayout.ROWWISE,
+    )
+    return tex.quantize(x, q)
+
+
+def _ep_overlap_mxfp8(data, scale_inv, colwise_data=None, colwise_scale_inv=None):
+    """An overlap call's 2D MXFP8 output [rows, cols] (E4M3 data and E8M0 scales in the layout the
+    call wrote) as the ScaledTensor the next call takes: rowwise, or rowwise and columnwise."""
+    rows, cols = data.shape
+    if colwise_data is None:
+        return ScaledTensorFactory.create_1x(
+            data, scale_inv.reshape(rows, cols // 32), scaling_mode=ScalingMode.MXFP8_1D_SCALING
+        )
+    return ScaledTensorFactory.create_2x(
+        data,
+        scale_inv.reshape(rows, cols // 32),
+        colwise_data,
+        colwise_scale_inv.reshape(rows // 32, cols),
+        scaling_mode=ScalingMode.MXFP8_1D_SCALING,
+    )
+
+
+def _ep_overlap_colwise_weight(data, scale_inv):
+    """The columnwise grouped MXFP8 weight [E, m, n] the forward saved as residuals (data, and its
+    flat GEMM-swizzled scales with the grouped allocation's padding)."""
+    return ScaledTensorFactory.create_1x(
+        data.reshape(-1),
+        scale_inv,
+        scaling_mode=ScalingMode.MXFP8_1D_SCALING,
+        is_colwise=True,
+        flatten_axis=-1,
+        original_shape=data.shape,
+        pre_swizzled=True,
+    )
+
+
+def _transpose_kernel_axes(kernel_axes):
+    """Logical axes of an [E, a, b] kernel stored as [E, b, a]. Axes that do not name all three
+    dims (e.g. ``()``, no logical names) are returned unchanged."""
+    if len(kernel_axes) != 3:
+        return kernel_axes
+    return (kernel_axes[0], kernel_axes[2], kernel_axes[1])
+
+
+def _ep_overlap_fc1_weight(wi, native_layout):
+    """FC1 weights as the overlap GEMM reads them: [E, 2F, H], gate/up in 32-row blocks."""
+    if native_layout:
+        return wi
+    gate, up = jnp.split(wi, 2, axis=-1)
+    return tex.pack_gated_activation_pair(gate, up).transpose(0, 2, 1)
+
+
+def _ep_overlap_fc1_weight_grad(d_w1, native_layout):
+    """Inverse layout map of :func:`_ep_overlap_fc1_weight` for the weight gradient."""
+    if native_layout:
+        return d_w1
+    gate, up = tex.unpack_gated_activation_pair(d_w1.transpose(0, 2, 1))
+    return jnp.concatenate((gate, up), axis=-1)
+
+
+def _ep_overlap_fwd(
+    x,
+    topk_idx_3d,
+    topk_w_3d,
+    wi,
+    wo,
+    *,
+    mesh,
+    batch_axes,
+    ep_axis,
+    cfg,
+    recv_pr,
+    native_layout,
+    fc2_native_layout=False,
+    mxfp8=False,
+    quantizer_sets=None,
+    quant_gather_axis=None,
+    dispatch_checkpoint_name=None,
+    fc1_checkpoint_names=(None, None),
+):
+    """Overlapped dispatch/FC1/SwiGLU/FC2/combine. MXFP8 quantizes the weights with the FC1/FC2
+    kernel quantizers of ``quantizer_sets`` (rowwise and columnwise). With ``quant_gather_axis``
+    (the FSDP axis, sharding the expert dimension together with EP), the weights enter as their
+    local shards, are quantized there and gathered as MXFP8 (``_gather_quantized_weight``).
+    Returns (output [B,S,H], total_recv_tokens, recv_topk_weights, handle_mem, residuals).
+
+    TE checkpoint names tag the residuals of the fused dispatch+FC1 call: the routing state
+    (``handle_mem``), received tokens (and their MXFP8 scales), received routing weights,
+    expert layout (expert_token_offsets), the FC1 output and, for BF16, the SwiGLU output (MXFP8 recomputes the
+    activation in the backward). The wo name tags nothing: the backward does not read FC2's
+    output. Under a names-based remat policy JAX rebuilds unsaved residuals by re-running the
+    fused dispatch+FC1 call only; FC2+combine is never re-run.
+
+    A re-run dispatch may place the received rows in a different order, so the residuals must be
+    saved or rebuilt together: each carries every given name (dispatch, wi_0, wi_1), nested, and
+    is saved when the policy saves any of them. A mixed policy (dispatch saved and FC1
+    rematerialized, or the reverse) therefore saves all of them."""
+    from jax.experimental.shard_map import shard_map
+
+    residual_names = (dispatch_checkpoint_name, *fc1_checkpoint_names)
+
+    def _named(values):
+        for name in residual_names:
+            if name is not None:
+                values = tuple(checkpoint_name(v, name) for v in values)
+        return values
+
+    H = x.shape[-1]
+    K = cfg.top_k
+    align = cfg.dispatch_output_per_expert_alignment
+    w1 = _ep_overlap_fc1_weight(wi, native_layout)
+    w2 = wo if fc2_native_layout else wo.transpose(0, 2, 1)
+    tok = P(batch_axes, None, None)
+    row = P(batch_axes)
+    row2 = P(batch_axes, None)
+    kspec = P(ep_axis, None, None)
+
+    def body(x_l, idx_l, w_l, w1_l, w2_l):
+        T = x_l.shape[0] * x_l.shape[1]
+        tokens = x_l.reshape(T, H)
+        idx = idx_l.reshape(T, K).astype(jnp.int32)
+        tw = w_l.reshape(T, K).astype(jnp.float32)
+        if mxfp8:
+            tok_q = _ep_overlap_mxfp8_rows(tokens)
+            fsdp_size = mesh.shape[quant_gather_axis] if quant_gather_axis is not None else 1
+            casted_w1 = _prepare_fc1_weight(
+                w1_l,
+                quantizer_sets[0].kernel,
+                fused=True,
+                native_layout=True,
+                quant_before_fsdp_ag=quant_gather_axis is not None,
+                fsdp_axis=quant_gather_axis,
+                fsdp_size=fsdp_size,
+                sharded_axis=0 if quant_gather_axis is not None else None,
+            )
+            casted_w2 = tex.grouped_quantize(w2_l, quantizer_sets[1].kernel, flatten_axis=-1)
+            if quant_gather_axis is not None:
+                casted_w2 = _gather_quantized_weight(casted_w2, quant_gather_axis, fsdp_size, 0)
+            # The backward reads both weights columnwise: keep those (data, padded swizzled
+            # scales) as the weight residuals.
+            weight_res = ()
+            for casted in (casted_w1, casted_w2):
+                col = casted.colwise_tensor
+                weight_res += (col.data.reshape(col.original_shape), col.scale_inv)
+            (
+                recv_tokens,
+                recv_scale,
+                recv_w,
+                gemm_out,
+                act_q,
+                act_s,
+                _counts,
+                offsets,
+                total,
+                handle_mem,
+            ) = tex_ep_overlap.ep_dispatch_gemm_fwd(
+                idx, tok_q, tw, casted_w1, recv_capacity=recv_pr, alignment=align
+            )
+            out = tex_ep_overlap.ep_combine_gemm_fwd(
+                handle_mem,
+                _ep_overlap_mxfp8(act_q, act_s),
+                recv_w,
+                offsets,
+                casted_w2,
+                num_tokens=T,
+                top_k=K,
+                alignment=align,
+            ).astype(x_l.dtype)
+            # The MXFP8 backward recomputes the activation; keep the received rows' scales instead.
+            act_out = recv_scale
+        else:
+            recv_tokens, _, recv_w, gemm_out, act_out, _, _counts, offsets, total, handle_mem = (
+                tex_ep_overlap.ep_dispatch_gemm_fwd(
+                    idx, tokens, tw, w1_l, recv_capacity=recv_pr, alignment=align
+                )
+            )
+            out = tex_ep_overlap.ep_combine_gemm_fwd(
+                handle_mem, act_out, recv_w, offsets, w2_l, num_tokens=T, top_k=K, alignment=align
+            )
+            weight_res = (w1_l, w2_l)
+        # The backward GEMMs read the forward's expert layout (expert_token_offsets).
+        recv_tokens, recv_w, offsets, handle_mem, gemm_out, act_out = _named(
+            (recv_tokens, recv_w, offsets, handle_mem, gemm_out, act_out)
+        )
+        return (
+            out.reshape(x_l.shape),
+            total,
+            recv_w,
+            handle_mem,
+            (recv_tokens, gemm_out, act_out, offsets),
+            weight_res,
+        )
+
+    eflat = P(ep_axis)
+    weight_res_specs = (kspec, eflat, kspec, eflat) if mxfp8 else (kspec, kspec)
+    w_in_spec = kspec
+    if quant_gather_axis is not None:
+        w_in_spec = P((ep_axis, quant_gather_axis), None, None)
+    out, total, recv_w, handle_mem, res, gathered = shard_map(
+        body,
+        mesh=mesh,
+        in_specs=(tok, tok, tok, w_in_spec, w_in_spec),
+        out_specs=(tok, row, row, row, (row2, row2, row2, row), weight_res_specs),
+        check_rep=False,
+    )(x, topk_idx_3d, topk_w_3d, w1, w2)
+    total = total.reshape(-1, 1)
+    # Residual weights for the backward: the per-EP-rank weights as the GEMMs read them (already
+    # gathered over the data axes), so an FSDP backward does not gather them again.
+    return out, total, recv_w, handle_mem, (*res, *gathered)
+
+
+def _ep_overlap_bwd(
+    d_output,
+    handle_mem,
+    recv_w,
+    residuals,
+    *,
+    mesh,
+    batch_axes,
+    ep_axis,
+    dp_axes,
+    cfg,
+    native_layout,
+    fc2_native_layout=False,
+    mxfp8=False,
+):
+    """Backward of :func:`_ep_overlap_fwd`. Returns (d_x, d_topk_w [B*S... ,K], d_wi, d_wo)."""
+    from jax.experimental.shard_map import shard_map
+
+    recv_tokens, gemm_out, act_out, offsets, *weights = residuals
+    H = d_output.shape[-1]
+    K = cfg.top_k
+    align = cfg.dispatch_output_per_expert_alignment
+    tok = P(batch_axes, None, None)
+    row = P(batch_axes)
+    row2 = P(batch_axes, None)
+    kspec = P(ep_axis, None, None)
+
+    def body(dy_l, hm, rw, rt, go, ao, offs, *ws):
+        T = dy_l.shape[0] * dy_l.shape[1]
+        dy = dy_l.reshape(T, H)
+        if mxfp8:
+            # ao holds the received rows' compact scales (see _ep_overlap_fwd).
+            w1_c, w1_cs, w2_c, w2_cs = ws  # columnwise MXFP8 weights saved by the forward
+            ggo, ggo_s, ggo_c, ggo_cs, grad_recv_w, d_w2 = tex_ep_overlap.ep_combine_gemm_bwd(
+                hm,
+                _ep_overlap_mxfp8_rows(dy),
+                go,
+                rw,
+                offs,
+                _ep_overlap_colwise_weight(w2_c, w2_cs),
+                top_k=K,
+                alignment=align,
+            )
+            grad_tokens, grad_topk, d_w1 = tex_ep_overlap.ep_dispatch_gemm_bwd(
+                hm,
+                _ep_overlap_mxfp8(ggo, ggo_s, ggo_c, ggo_cs),
+                grad_recv_w,
+                offs,
+                _ep_overlap_colwise_weight(w1_c, w1_cs),
+                _ep_overlap_mxfp8(rt, ao),
+                num_tokens=T,
+                top_k=K,
+                alignment=align,
+            )
+        else:
+            w1_l, w2_l = ws
+            grad_gemm_out, _, _, _, grad_recv_w, d_w2 = tex_ep_overlap.ep_combine_gemm_bwd(
+                hm, dy, go, rw, offs, w2_l, top_k=K, alignment=align, wgrad_input=ao
+            )
+            grad_tokens, grad_topk, d_w1 = tex_ep_overlap.ep_dispatch_gemm_bwd(
+                hm,
+                grad_gemm_out,
+                grad_recv_w,
+                offs,
+                w1_l,
+                rt,
+                num_tokens=T,
+                top_k=K,
+                alignment=align,
+            )
+        if dp_axes:
+            d_w1 = jax.lax.psum(d_w1, axis_name=dp_axes)
+            d_w2 = jax.lax.psum(d_w2, axis_name=dp_axes)
+        return grad_tokens.reshape(dy_l.shape), grad_topk.reshape(*dy_l.shape[:2], K), d_w1, d_w2
+
+    d_x, d_topk_w, d_w1, d_w2 = shard_map(
+        body,
+        mesh=mesh,
+        in_specs=(tok, row, row, row2, row2, row2, row)
+        + ((kspec, P(ep_axis), kspec, P(ep_axis)) if mxfp8 else (kspec, kspec)),
+        out_specs=(tok, tok, kspec, kspec),
+        check_rep=False,
+    )(d_output, handle_mem, recv_w, recv_tokens, gemm_out, act_out, offsets, *weights)
+    d_wi = _ep_overlap_fc1_weight_grad(d_w1, native_layout)
+    d_wo = d_w2 if fc2_native_layout else d_w2.transpose(0, 2, 1)
+    return d_x, d_topk_w, d_wi, d_wo
+
+
+# =============================================================================
 # custom_vjp + public entry
 # =============================================================================
 
 
-@partial(jax.custom_vjp, nondiff_argnums=tuple(range(9, 28)))
+@partial(jax.custom_vjp, nondiff_argnums=tuple(range(9, 29)))
 def _moe(
     x,
     router_info,
@@ -2223,6 +2775,7 @@ def _moe(
     use_cudnn_fusion: bool = True,
     cudnn_native_weight_layout: Optional[bool] = None,
     act_params: ActivationParams = ActivationParams(),
+    use_ep_overlap: bool = False,
 ):
     primal, _ = _moe_fwd_rule(
         x,
@@ -2253,6 +2806,7 @@ def _moe(
         use_cudnn_fusion,
         cudnn_native_weight_layout,
         act_params,
+        use_ep_overlap,
     )
     return primal
 
@@ -2292,6 +2846,8 @@ def moe(
     cudnn_native_weight_layout: Optional[bool] = None,
     dispatch_quantizer: Optional[Quantizer] = None,
     activation_params: Optional[dict] = None,
+    enable_ep_overlap: bool = False,
+    fc2_native_weight_layout: bool = False,
 ) -> Tuple[jnp.ndarray, Optional[jnp.ndarray], jnp.ndarray, jnp.ndarray]:
     """Run a full MoE block under a single fused custom_vjp on the TE EP path.
 
@@ -2390,6 +2946,26 @@ def moe(
         E4M3 quantizers are supported, and the hidden size must be a multiple of 512. The
         quantizer's layout is ignored; tokens are always quantized rowwise. Defaults to
         ``None`` (no dispatch quantization).
+    enable_ep_overlap : bool
+        Run dispatch -> FC1 -> SwiGLU -> FC2 -> combine and its backward as NCCL EP calls
+        overlapped with grouped GEMMs (device readiness signals; ep_gemm.h). The call runs the
+        overlap or raises; there is no fallback. Requirements: SM 10.0/10.3/10.7;
+        ``ep_bootstrap(num_topk=top_k, max_num_sms>0)``; an EP alignment of 256 (the default
+        ``use_cudnn_fusion=True``); BF16 or MXFP8 (E4M3) recipe; BF16 inputs and weights;
+        SwiGLU; no biases; hidden % 256 == 0 and FFN % 64 == 0 (MXFP8: 512 and 256);
+        recv_capacity_per_rank % 256 == 0. Matches the regular path within BF16 rounding (the
+        routing weight is applied before FC2). TE checkpoint names: the dispatch, wi_0 and wi_1
+        names all tag the residuals of the fused dispatch+FC1 call (routing state, received
+        tokens/scales/weights, expert layout, FC1 output and, for BF16, the SwiGLU output),
+        which are saved when the policy saves any of these names and otherwise rebuilt by
+        re-running only the fused dispatch+FC1 call (never FC2+combine); the wo name tags
+        nothing (the backward does not read FC2's output).
+        Defaults to ``False``.
+    fc2_native_weight_layout : bool
+        ``True`` selects FC2 storage ``wo`` [E, H, F] (the overlap GEMM's layout) instead of
+        [E, F, H]. With ``enable_ep_overlap``, use it together with
+        ``cudnn_native_weight_layout=True`` to avoid a per-step weight layout conversion.
+        Defaults to ``False``.
 
     Notes
     -----
@@ -2403,6 +2979,12 @@ def moe(
     ``RouterComputationInfo.gate_kernel_axes`` remain logical-axis tuples
     resolved through the active Flax rules. The selected MeshResource is also used by internal TE sharding
     in both forward and backward, independently of an enclosing global context.
+
+    ``enable_ep_overlap=True`` runs dispatch -> FC1 -> SwiGLU -> FC2 -> combine (and the backward)
+    as NCCL EP calls overlapped with CuTeDSL grouped GEMMs (see ``enable_ep_overlap`` for the
+    requirements; unmet ones raise). The overlap GEMMs read FC1 as [E, 2F, H] (gate/up in 32-row
+    blocks, i.e. ``cudnn_native_weight_layout=True``) and FC2 as [E, H, F]
+    (``fc2_native_weight_layout=True``); weights stored in other layouts are converted every pass.
 
     See module docstring for the rest of the parameter semantics and the
     surrounding design rationale.
@@ -2490,6 +3072,46 @@ def moe(
                 rejection_reasons, activation_type=activation_type
             )
 
+        use_ep_overlap = _EP_OVERLAP_OFF
+        if enable_ep_overlap:
+            overlap_errors = _ep_overlap_errors(
+                x,
+                router_info,
+                wi,
+                wo,
+                wi_0_bias,
+                wi_1_bias,
+                wo_bias,
+                quantizer_sets,
+                dispatch_quantizer,
+                num_experts=num_experts,
+                activation_type=activation_type,
+                mesh_resource=mesh_resource,
+                quant_before_fsdp_ag=quant_before_fsdp_ag,
+                recv_capacity_per_rank=recv_capacity_per_rank,
+                use_cudnn_fusion=use_cudnn_fusion,
+                wi_kernel_axes=wi_kernel_axes,
+                wo_kernel_axes=wo_kernel_axes,
+            )
+            if overlap_errors:
+                raise ValueError("enable_ep_overlap=True: " + "; ".join(overlap_errors))
+            use_ep_overlap = _EP_OVERLAP_FC2_NATIVE if fc2_native_weight_layout else _EP_OVERLAP_ON
+            use_cudnn_jax_fusion = False
+            if not (cudnn_native_weight_layout and fc2_native_weight_layout):
+                warnings.warn(
+                    "enable_ep_overlap=True with weights stored in the default layout: the"
+                    " overlap GEMMs read wi as [E, 2F, H] (cudnn_native_weight_layout=True) and"
+                    " wo as [E, H, F] (fc2_native_weight_layout=True), so each pass converts"
+                    " the weights in the graph (one weight-sized copy each way), which can"
+                    " cost more than the overlap saves.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        if fc2_native_weight_layout and not use_ep_overlap:
+            # wo is stored [E, H, F] (the overlap GEMM's layout); the regular path reads [E, F, H].
+            wo = wo.transpose(0, 2, 1)
+            wo_kernel_axes = _transpose_kernel_axes(wo_kernel_axes)
+
         output, aux_loss, total_recv_tokens, expert_counts = _moe(
             x,
             router_info,
@@ -2519,6 +3141,7 @@ def moe(
             use_cudnn_fusion,
             cudnn_native_weight_layout,
             act_params,
+            use_ep_overlap,
         )
         if not has_aux_loss:
             aux_loss = None

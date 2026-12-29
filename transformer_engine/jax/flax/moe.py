@@ -38,10 +38,12 @@ from ..moe import (
     RouterComputationInfo,
     _moe_mesh_axes,
     _resolve_moe_mesh_resource,
+    _transpose_kernel_axes,
     moe,
 )
 from ..quantize import QuantizerSet
 from ..router import ScoreFunction
+from ..cpp_extensions import pack_gated_activation_pair
 from ..sharding import MeshResource, _get_mesh, global_shard_guard
 from .module import TransformerEngineBase
 
@@ -127,6 +129,9 @@ class _MoEBlock(TransformerEngineBase):
     dispatch_checkpoint_name : Optional[str]
         JAX rematerialization checkpoint name for the EP dispatch outputs.
         ``None`` leaves them unnamed.
+    wi_0_checkpoint_name, wi_1_checkpoint_name, wo_checkpoint_name : Optional[str]
+        JAX rematerialization checkpoint names for the FC1 (gate, up) and FC2 outputs, forwarded
+        to :func:`moe`. ``None`` leaves them unnamed.
     dispatch_quantization_recipe : Optional[Recipe]
         Recipe used to quantize tokens before EP dispatch so that the dispatch moves quantized
         data plus compact scales instead of high-precision activations. Only MXFP8 recipes are
@@ -136,6 +141,24 @@ class _MoEBlock(TransformerEngineBase):
         Compute global per-expert assignment counts. Set to ``False`` when
         callers do not consume the counts to avoid the associated all-reduce;
         the returned ``expert_counts`` is then a zero-filled array.
+
+    enable_ep_overlap : bool
+        Overlap the EP dispatch/combine with the expert grouped GEMMs (NCCL EP readiness
+        signals, forward and backward). Runs the overlap or raises; there is no fallback. See
+        :func:`moe` for the requirements.
+        Default ``False``.
+    cudnn_native_weight_layout : bool
+        Store ``wi`` as ``[E, 2 * intermediate_size, hidden]`` with gate/up in alternating 32-row
+        blocks (the layout cuDNN's GLU fusion and the EP overlap FC1 GEMM read) instead of
+        ``[E, hidden, 2 * intermediate_size]``. Forwarded to :func:`moe`. Default ``False``.
+    fc2_native_weight_layout : bool
+        Store ``wo`` as ``[E, hidden, intermediate_size]`` (the EP overlap FC2 GEMM's layout)
+        instead of ``[E, intermediate_size, hidden]``. Forwarded to :func:`moe`. Default ``False``.
+
+    With either native layout the logical axes of the weight are permuted to match, and the
+    initializer runs in the default layout and is permuted, so the initial values equal the
+    default layout's. Checkpoints are not interchangeable between layouts. With
+    ``enable_ep_overlap`` both native layouts avoid a per-step weight layout conversion.
 
     Per-expert dispatch-slot alignment is 256 tokens when fusion is requested,
     including fallbacks, and 128 tokens with ``use_cudnn_fusion=False``.
@@ -183,8 +206,14 @@ class _MoEBlock(TransformerEngineBase):
     apply_topk_weights_early: bool = False
     recv_capacity_per_rank: Optional[int] = None
     dispatch_checkpoint_name: Optional[str] = None
+    wi_0_checkpoint_name: Optional[str] = None
+    wi_1_checkpoint_name: Optional[str] = None
+    wo_checkpoint_name: Optional[str] = None
     dispatch_quantization_recipe: Optional[Recipe] = None
     collect_expert_counts: bool = True
+    enable_ep_overlap: bool = False
+    cudnn_native_weight_layout: bool = False
+    fc2_native_weight_layout: bool = False
 
     # Dtypes / init / misc
     dtype: DType = jnp.float32
@@ -253,16 +282,42 @@ class _MoEBlock(TransformerEngineBase):
         # projections contiguous lets the functional MoE path quantize and
         # all-gather one FP8 data buffer (and one scale buffer), rather than
         # materializing a concatenate inside the custom-VJP.
+        wi_shape = (self.num_experts, hidden_size, 2 * self.intermediate_size)
+        wo_shape = (self.num_experts, self.intermediate_size, hidden_size)
+        wi_kernel_axes, wo_kernel_axes = self.wi_kernel_axes, self.wo_kernel_axes
+        wi_init, wo_init = self.kernel_init, self.kernel_init
+        # Native layouts initialize in the default layout, then permute, so values match it.
+        if self.cudnn_native_weight_layout:
+
+            def native_wi_init(key, shape, dtype, _init=self.kernel_init, _shape=wi_shape):
+                del shape
+                gate, up = jnp.split(_init(key, _shape, dtype), 2, axis=-1)
+                return pack_gated_activation_pair(gate, up).transpose(0, 2, 1)
+
+            wi_init = native_wi_init
+
+            wi_shape = (wi_shape[0], wi_shape[2], wi_shape[1])
+            wi_kernel_axes = _transpose_kernel_axes(wi_kernel_axes)
+        if self.fc2_native_weight_layout:
+
+            def native_wo_init(key, shape, dtype, _init=self.kernel_init, _shape=wo_shape):
+                del shape
+                return _init(key, _shape, dtype).transpose(0, 2, 1)
+
+            wo_init = native_wo_init
+
+            wo_shape = (wo_shape[0], wo_shape[2], wo_shape[1])
+            wo_kernel_axes = _transpose_kernel_axes(wo_kernel_axes)
         wi = self.param(
             "wi",
-            nn.with_logical_partitioning(self.kernel_init, self.wi_kernel_axes),
-            (self.num_experts, hidden_size, 2 * self.intermediate_size),
+            nn.with_logical_partitioning(wi_init, wi_kernel_axes),
+            wi_shape,
             self.dtype,
         )
         wo = self.param(
             "wo",
-            nn.with_logical_partitioning(self.kernel_init, self.wo_kernel_axes),
-            (self.num_experts, self.intermediate_size, hidden_size),
+            nn.with_logical_partitioning(wo_init, wo_kernel_axes),
+            wo_shape,
             self.dtype,
         )
         wi_0_bias = wi_1_bias = wo_bias = None
@@ -357,7 +412,7 @@ class _MoEBlock(TransformerEngineBase):
                 activation_type=self.activation_type,
                 activation_params=self.activation_params,
                 use_cudnn_fusion=self.use_cudnn_fusion,
-                cudnn_native_weight_layout=False,
+                cudnn_native_weight_layout=self.cudnn_native_weight_layout,
                 apply_topk_weights_early=self.apply_topk_weights_early,
                 quantizer_sets=quantizer_sets,
                 recv_capacity_per_rank=self.recv_capacity_per_rank,
@@ -365,9 +420,14 @@ class _MoEBlock(TransformerEngineBase):
                 quant_before_fsdp_ag=quant_before_fsdp_ag,
                 mesh_resource=mesh_resource,
                 input_axes=self.input_axes,
-                wi_kernel_axes=self.wi_kernel_axes,
-                wo_kernel_axes=self.wo_kernel_axes,
+                wi_kernel_axes=wi_kernel_axes,
+                wo_kernel_axes=wo_kernel_axes,
                 dtype=self.dtype,
                 dispatch_checkpoint_name=self.dispatch_checkpoint_name,
+                wi_0_checkpoint_name=self.wi_0_checkpoint_name,
+                wi_1_checkpoint_name=self.wi_1_checkpoint_name,
+                wo_checkpoint_name=self.wo_checkpoint_name,
                 dispatch_quantizer=dispatch_quantizer,
+                enable_ep_overlap=self.enable_ep_overlap,
+                fc2_native_weight_layout=self.fc2_native_weight_layout,
             )

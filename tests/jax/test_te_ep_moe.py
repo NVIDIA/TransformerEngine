@@ -46,6 +46,7 @@ then tears down EP and runs all cuDNN cases in the same processes:
 import math
 import importlib
 import os
+import re
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.5")
@@ -232,6 +233,29 @@ GRAD_GATE_TOLERANCE = {
 # the bf16-rounded softmax inside the topk kernel.
 AUX_TOLERANCE = {"atol": 1e-6, "rtol": 1e-6}
 
+# EP/GEMM overlap arm (enable_ep_overlap=True): the CuTeDSL GEMMs round differently from TE's
+# grouped GEMM, and the routing-weight gradient is reduced with float32 atomics, so its gradients
+# (gate, d_x) are reproducible only to reduction order. Same reference, wider bounds.
+OVERLAP_FWD_TOLERANCE = {
+    "bf16": {"atol": 4e-3, "rtol": 4e-3},
+    "mxfp8": {"atol": 1.5e-2, "rtol": 1.5e-2},
+}
+OVERLAP_GRAD_TOLERANCE = {
+    "bf16": {"atol": 2e-6, "rtol": 2e-2},
+    "mxfp8": {"atol": 4e-6, "rtol": 4e-2},
+}
+# Communication SMs per NCCL EP call; the overlap path needs an explicit ep_bootstrap budget.
+OVERLAP_COMM_SMS = 24
+# The overlap arm's FFN size: MXFP8 overlap needs a multiple of 256 (768 keeps FC1 non-square).
+OVERLAP_INTER = 768
+OVERLAP_TARGETS = tuple(
+    f"te_ep_{op}_gemm_{direction}_ffi"
+    for direction in ("fwd", "bwd")
+    for op in ("dispatch", "combine")
+)
+# ScalingMode values the overlap custom calls carry as their scaling_mode attribute.
+OVERLAP_SCALING_MODE = {"bf16": 0, "mxfp8": 2}
+
 
 # -----------------------------------------------------------------------------
 # Fixtures
@@ -286,6 +310,8 @@ def mesh(use_cudnn_fusion):
             max_token_dtype=DTYPE,
             mesh_resource=EXPLICIT_MESH_RESOURCE,
             num_topk=TOPK,
+            max_num_sms=OVERLAP_COMM_SMS,
+            overlap=True,
         )
     record_ep_bootstrap_signature_for_moe(
         num_experts=NUM_EXPERTS,
@@ -498,9 +524,15 @@ def _make_block(
     quant_before_fsdp_ag=False,
     mesh_resource=EXPLICIT_MESH_RESOURCE,
     dispatch_quantization_recipe=None,
+    enable_ep_overlap=False,
+    intermediate_size=INTER,
+    ffn_checkpoint_names=(None, None, None),
     use_cudnn_fusion,
     activation_type="silu",
     activation_params=None,
+    cudnn_native_weight_layout=False,
+    fc2_native_weight_layout=False,
+    kernel_axes=None,
 ):
     if input_axes is None:
         input_axes = ("batch", *([None] * (INPUT_RANK - 1)))
@@ -509,7 +541,11 @@ def _make_block(
         activation_params=activation_params,
         num_experts=NUM_EXPERTS,
         num_experts_per_tok=TOPK,
-        intermediate_size=INTER,
+        intermediate_size=intermediate_size,
+        enable_ep_overlap=enable_ep_overlap,
+        wi_0_checkpoint_name=ffn_checkpoint_names[0],
+        wi_1_checkpoint_name=ffn_checkpoint_names[1],
+        wo_checkpoint_name=ffn_checkpoint_names[2],
         mesh_resource=mesh_resource,
         apply_topk_weights_early=apply_topk_weights_early,
         aux_loss_coeff=aux_loss_coeff,
@@ -523,7 +559,11 @@ def _make_block(
         quant_before_fsdp_ag=quant_before_fsdp_ag,
         use_cudnn_fusion=use_cudnn_fusion,
         dispatch_quantization_recipe=dispatch_quantization_recipe,
+        cudnn_native_weight_layout=cudnn_native_weight_layout,
+        fc2_native_weight_layout=fc2_native_weight_layout,
     )
+    if kernel_axes is not None:
+        kwargs["wi_kernel_axes"], kwargs["wo_kernel_axes"] = kernel_axes
     # Custom expert_bias_init lets tests inject a non-zero expert_bias without
     # poking variables['params'] post-init.
     if expert_bias_init is not None:
@@ -578,14 +618,53 @@ def _ctx(mesh):
     return _Combo()
 
 
-def _init_apply(block, mesh, x, key):
+def _init_apply(block, mesh, x, key, *, return_hlo=False):
     with _ctx(mesh):
         x_sh = _shard_inputs(x, mesh)
         variables = jax.jit(block.init)(key, x_sh)
         jax.block_until_ready(jax.tree_util.tree_leaves(variables)[0])
-        output, aux, _trt, expert_counts = jax.jit(block.apply)(variables, x_sh)
+        apply_fn = jax.jit(block.apply)
+        output, aux, _trt, expert_counts = apply_fn(variables, x_sh)
         jax.block_until_ready(output)
+        if return_hlo:
+            return variables, output, aux, expert_counts, apply_fn.lower(variables, x_sh).as_text()
     return variables, output, aux, expert_counts
+
+
+def _skip_unless_overlap_available(ep_overlap, use_cudnn_fusion):
+    """Skip the overlap arm cleanly when its prerequisites are missing."""
+    if not ep_overlap:
+        return
+    if not use_cudnn_fusion:
+        # use_cudnn_fusion=False bootstraps EP at the 128-row alignment; the overlap GEMMs take
+        # 256 only until the cuDNN FE kernels have tail tiles (test_ep_overlap_unmet_requirement_
+        # raises checks that it raises there).
+        pytest.skip("the EP/GEMM overlap needs the 256-row EP alignment of the cudnn arm")
+    import transformer_engine_jax
+
+    if not hasattr(transformer_engine_jax, "ep_overlap_prepare"):
+        pytest.skip("TE was built without the EP/GEMM overlap")
+    if (
+        os.environ.get("NVTE_ENABLE_CUTEDSL_BACKEND") != "1"
+        or os.environ.get("NVTE_MOE_OVERLAP") != "1"
+    ):
+        pytest.skip(
+            "the EP/GEMM overlap needs NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP=1"
+        )
+
+
+def _assert_overlap_ran(hlo, quantization, directions=("fwd", "bwd")):
+    """Every overlap custom call of ``directions`` is in the lowered HLO with the expected
+    scaling_mode, so a silent fallback to the non-overlapped path fails the test."""
+    modes = {}
+    for line in hlo.splitlines():
+        for target in OVERLAP_TARGETS:
+            if f"@{target}(" in line:
+                m = re.search(r"scaling_mode = (\d+)", line)
+                modes.setdefault(target, set()).add(int(m.group(1)) if m else None)
+    for target in OVERLAP_TARGETS:
+        if target.rsplit("_", 2)[-2] in directions:
+            assert modes.get(target) == {OVERLAP_SCALING_MODE[quantization]}, (target, modes)
 
 
 def _grad_step(
@@ -595,6 +674,7 @@ def _grad_step(
     x,
     *,
     include_aux=False,
+    return_hlo=False,
 ):
     """Run jax.grad of mean(out^2) [+ aux if include_aux] vs (params, x).
 
@@ -612,9 +692,12 @@ def _grad_step(
                 loss = loss + aux.astype(jnp.float32)
             return loss
 
-        grads_v, grad_x = jax.jit(jax.grad(loss_fn, argnums=(0, 1)))(variables, x_sh)
+        grad_fn = jax.jit(jax.grad(loss_fn, argnums=(0, 1)))
+        grads_v, grad_x = grad_fn(variables, x_sh)
         jax.block_until_ready(jax.tree_util.tree_leaves(grads_v)[0])
         jax.block_until_ready(grad_x)
+        if return_hlo:
+            return grads_v, grad_x, grad_fn.lower(variables, x_sh).as_text()
         return grads_v, grad_x
 
 
@@ -906,10 +989,23 @@ class TestTeEpMoeForward:
 
     @pytest.mark.parametrize("config", _CONFIGS)
     @pytest.mark.parametrize("quantization", _QUANTIZATION_CASES)
-    def test_forward(self, mesh, config, quantization, make_block):
-        block = make_block(**config, quantization_recipe=_quantization_recipe(quantization))
+    @pytest.mark.parametrize("ep_overlap", [False, True], ids=["no_overlap", "overlap"])
+    def test_forward(self, mesh, config, quantization, ep_overlap, make_block, use_cudnn_fusion):
+        _skip_unless_overlap_available(ep_overlap, use_cudnn_fusion)
+        block = make_block(
+            **config,
+            quantization_recipe=_quantization_recipe(quantization),
+            enable_ep_overlap=ep_overlap,
+            intermediate_size=OVERLAP_INTER if ep_overlap else INTER,
+        )
         x = _make_inputs(jax.random.PRNGKey(0))
-        variables, output, aux, expert_counts = _init_apply(block, mesh, x, jax.random.PRNGKey(1))
+        variables, output, aux, expert_counts, hlo = _init_apply(
+            block, mesh, x, jax.random.PRNGKey(1), return_hlo=True
+        )
+        if ep_overlap:
+            _assert_overlap_ran(hlo, quantization, directions=("fwd",))
+        else:
+            assert "te_ep_dispatch_gemm_fwd_ffi" not in hlo
 
         # Shape / dtype / finiteness (cheap; on the local shard).
         assert output.shape == x.shape
@@ -939,8 +1035,11 @@ class TestTeEpMoeForward:
         np.testing.assert_allclose(
             out_te_np.astype(np.float32),
             np.asarray(jax.device_get(out_ref)).astype(np.float32),
-            **FWD_TOLERANCE[quantization],
-            err_msg=f"forward parity breach for config={config}, quantization={quantization}",
+            **(OVERLAP_FWD_TOLERANCE if ep_overlap else FWD_TOLERANCE)[quantization],
+            err_msg=(
+                f"forward parity breach for config={config}, quantization={quantization},"
+                f" ep_overlap={ep_overlap}"
+            ),
         )
 
 
@@ -1243,11 +1342,20 @@ class TestTeEpMoeBackward:
 
     @pytest.mark.parametrize("config", _CONFIGS)
     @pytest.mark.parametrize("quantization", _QUANTIZATION_CASES)
-    def test_backward(self, mesh, config, quantization, make_block):
-        block = make_block(**config, quantization_recipe=_quantization_recipe(quantization))
+    @pytest.mark.parametrize("ep_overlap", [False, True], ids=["no_overlap", "overlap"])
+    def test_backward(self, mesh, config, quantization, ep_overlap, make_block, use_cudnn_fusion):
+        _skip_unless_overlap_available(ep_overlap, use_cudnn_fusion)
+        block = make_block(
+            **config,
+            quantization_recipe=_quantization_recipe(quantization),
+            enable_ep_overlap=ep_overlap,
+            intermediate_size=OVERLAP_INTER if ep_overlap else INTER,
+        )
         x = _make_inputs(jax.random.PRNGKey(2))
         variables, _, _, _ = _init_apply(block, mesh, x, jax.random.PRNGKey(3))
-        grads_te, grad_x_te = _grad_step(block, variables, mesh, x)
+        grads_te, grad_x_te, hlo = _grad_step(block, variables, mesh, x, return_hlo=True)
+        if ep_overlap:
+            _assert_overlap_ran(hlo, quantization)
 
         # Reference grads via jax.grad over the pure-JAX MoE with the
         # same config. argnums=(0, 1) so the reference also produces a
@@ -1283,6 +1391,8 @@ class TestTeEpMoeBackward:
             assert np.all(np.isfinite(g_te)), f"{name} grad has NaN/Inf [config={config}]"
             assert np.any(g_te != 0.0), f"{name} grad identically zero [config={config}]"
             tolerances = GRAD_GATE_TOLERANCE if name == "gate_kernel" else GRAD_FFN_TOLERANCE
+            if ep_overlap:
+                tolerances = OVERLAP_GRAD_TOLERANCE
             np.testing.assert_allclose(
                 g_te.astype(np.float32),
                 grads_ref_np[name].astype(np.float32),
@@ -1309,7 +1419,7 @@ class TestTeEpMoeBackward:
         np.testing.assert_allclose(
             grad_x_te_np.astype(np.float32),
             grad_x_ref_np.astype(np.float32),
-            **GRAD_FFN_TOLERANCE[quantization],
+            **(OVERLAP_GRAD_TOLERANCE if ep_overlap else GRAD_FFN_TOLERANCE)[quantization],
             err_msg=f"d_x parity breach [config={config}, quantization={quantization}]",
         )
 
@@ -1454,6 +1564,257 @@ def test_dispatch_and_grads_reproducible(mesh, make_block):
     np.testing.assert_array_equal(grad_x_a, grad_x_b)
     for name, grad in grads_a.items():
         np.testing.assert_array_equal(grad, grads_b[name], err_msg=f"{name} grad differs")
+
+
+@pytest.mark.parametrize(
+    "block_kwargs, match",
+    [
+        pytest.param(dict(quantization="mxfp8", intermediate_size=INTER), "of 256", id="ffn"),
+        pytest.param(dict(quant_before_fsdp_ag=True), "MXFP8 recipe", id="qbfag_bf16"),
+    ],
+)
+def test_ep_overlap_unmet_requirement_raises(
+    mesh, make_block, use_cudnn_fusion, block_kwargs, match
+):
+    """enable_ep_overlap=True never falls back: an unmet requirement raises at trace time."""
+    _skip_unless_overlap_available(True, use_cudnn_fusion)
+    kwargs = {"intermediate_size": OVERLAP_INTER, **block_kwargs}
+    kwargs["quantization_recipe"] = _quantization_recipe(kwargs.pop("quantization", "bf16"))
+    with pytest.raises(ValueError, match=match):
+        _init_apply(
+            make_block(enable_ep_overlap=True, **kwargs),
+            mesh,
+            _make_inputs(jax.random.PRNGKey(36)),
+            jax.random.PRNGKey(37),
+        )
+
+
+def test_ep_overlap_rejects_nccl_ep_sm_env(mesh, make_block, use_cudnn_fusion):
+    """An NCCL EP SM override set at ep_bootstrap (NCCL_EP_COMM_SMS) is rejected by TE common at
+    trace time, with its message: the overlap splits the SMs by the ep_bootstrap counts. Runs only
+    when the variable was set before the bootstrap (the QA script runs this test so)."""
+    _skip_unless_overlap_available(True, use_cudnn_fusion)
+    if not os.environ.get("NCCL_EP_COMM_SMS"):
+        pytest.skip("needs NCCL_EP_COMM_SMS set at ep_bootstrap")
+    with pytest.raises(RuntimeError, match="unset NCCL_EP_COMM_SMS before ep_bootstrap"):
+        _init_apply(
+            make_block(enable_ep_overlap=True, intermediate_size=OVERLAP_INTER),
+            mesh,
+            _make_inputs(jax.random.PRNGKey(36)),
+            jax.random.PRNGKey(37),
+        )
+
+
+@pytest.mark.parametrize(
+    "saved",
+    [
+        ("moe_mlpwo",),
+        (),
+        ("moe_dispatch", "moe_mlpwo"),
+        ("moe_mlpwi_0", "moe_mlpwi_1", "moe_mlpwo"),
+    ],
+    ids=["wo", "none", "dispatch_wo", "wi_wo"],
+)
+@pytest.mark.parametrize("quantization", _QUANTIZATION_CASES)
+def test_ep_remat_policy(mesh, make_block, use_cudnn_fusion, quantization, saved):
+    """Names-based remat policies (``saved`` names are kept, the rest rematerialized; "wo" is
+    MaxText's custom remat: dispatch and FC1 remat, FC2 saved). With the overlap, the loss and
+    gradients match the un-rematerialized flag-off step, and the backward re-runs only the fused
+    dispatch+FC1 call when none of its names is saved (two in the step), never FC2+combine.
+
+    The flag-off path is checked only when every name is rematerialized: when some of its
+    residuals are saved and the dispatch is re-run, the re-run's received-row order can differ
+    from the saved residuals', which corrupts the gate and input gradients (known defect of the
+    regular path, measured relative error ~1)."""
+    _skip_unless_overlap_available(True, use_cudnn_fusion)
+    names = dict(
+        dispatch_checkpoint_name="moe_dispatch",
+        ffn_checkpoint_names=("moe_mlpwi_0", "moe_mlpwi_1", "moe_mlpwo"),
+    )
+    policy = jax.checkpoint_policies.save_only_these_names(*saved)
+    x = _make_inputs(jax.random.PRNGKey(42))
+    common = dict(
+        quantization_recipe=_quantization_recipe(quantization),
+        intermediate_size=OVERLAP_INTER,
+        **names,
+    )
+    variables, _, _, _ = _init_apply(make_block(**common), mesh, x, jax.random.PRNGKey(43))
+    results = {}
+    with _ctx(mesh):
+        x_sh = _shard_inputs(x, mesh)
+        for overlap in (False, True):
+            block = make_block(enable_ep_overlap=overlap, **common)
+            for remat in (False, True):
+
+                def loss_fn(v, x, block=block, remat=remat):
+                    apply = lambda v, x: block.apply(v, x)[0]
+                    if remat:
+                        apply = jax.checkpoint(apply, policy=policy)
+                    return jnp.mean(apply(v, x).astype(jnp.float32) ** 2)
+
+                step = jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1)))
+                hlo = step.lower(variables, x_sh).compile().as_text()
+                loss, (grads, grad_x) = step(variables, x_sh)
+                counts = {
+                    t: len(re.findall(rf'custom_call_target="{t}"', hlo)) for t in OVERLAP_TARGETS
+                }
+                results[overlap, remat] = (loss, grads, grad_x, counts)
+    for remat in (False, True):
+        assert set(results[False, remat][3].values()) == {0}
+    on, on_remat = results[True, False][3], results[True, True][3]
+    assert on == dict.fromkeys(OVERLAP_TARGETS, 1), on
+    rerun = not {"moe_dispatch", "moe_mlpwi_0", "moe_mlpwi_1"} & set(saved)
+    assert on_remat == dict(on, te_ep_dispatch_gemm_fwd_ffi=1 + rerun), on_remat
+    if saved:
+        del results[False, True]
+    tol = OVERLAP_GRAD_TOLERANCE[quantization]
+    ref_loss, ref_grads, ref_grad_x, _ = results[False, False]
+
+    def tensors(grads, grad_x):
+        named = {k: _unwrap(grads["params"][k]) for k in ("gate_kernel", "wi", "wo")}
+        named["x"] = grad_x
+        return {k: _to_global_numpy(v, mesh).astype(np.float32) for k, v in named.items()}
+
+    ref = tensors(ref_grads, ref_grad_x)
+    failures = []
+    for (overlap, remat), (loss, grads, grad_x, _) in results.items():
+        np.testing.assert_allclose(float(loss), float(ref_loss), rtol=tol["rtol"])
+        for name, value in tensors(grads, grad_x).items():
+            if not np.allclose(value, ref[name], **tol):
+                rel = np.max(np.abs(value - ref[name])) / max(np.max(np.abs(ref[name])), 1e-30)
+                failures.append((overlap, remat, name, float(rel)))
+    assert not failures, failures
+
+
+def test_ep_overlap_rejects_alignment_below_256(mesh, make_block, use_cudnn_fusion):
+    """use_cudnn_fusion=False bootstraps EP at the 128-row alignment, which the overlap GEMMs do
+    not take yet: enable_ep_overlap=True raises instead of running another path."""
+    if use_cudnn_fusion:
+        pytest.skip("the cudnn arm bootstraps at the 256-row alignment the overlap takes")
+    with pytest.raises(ValueError, match="EP alignment of 256"):
+        _init_apply(
+            make_block(enable_ep_overlap=True, intermediate_size=OVERLAP_INTER),
+            mesh,
+            _make_inputs(jax.random.PRNGKey(44)),
+            jax.random.PRNGKey(45),
+        )
+
+
+def _default_layout_params(tree, native, mesh):
+    """Global numpy float32 wi, wo, gate_kernel of a params/grads tree, native layouts mapped back
+    to the default ``wi [E, H, 2F]`` (gate | up) and ``wo [E, F, H]``."""
+    from transformer_engine.jax.cpp_extensions import unpack_gated_activation_pair
+
+    out = {}
+    for name in ("wi", "wo", "gate_kernel"):
+        value = _to_global_numpy(_unwrap(tree[name]), mesh)
+        if native and name == "wi":
+            gate, up = unpack_gated_activation_pair(jnp.asarray(value.transpose(0, 2, 1)))
+            value = np.concatenate((np.asarray(gate), np.asarray(up)), axis=-1)
+        elif native and name == "wo":
+            value = value.transpose(0, 2, 1)
+        out[name] = value.astype(np.float32)
+    return out
+
+
+@pytest.mark.parametrize("quantization", _QUANTIZATION_CASES)
+@pytest.mark.parametrize("ep_overlap", [False, True], ids=["no_overlap", "overlap"])
+@pytest.mark.parametrize("kernel_axes", [None, ((), ())], ids=["named_axes", "unnamed_axes"])
+def test_ep_native_weight_layouts(
+    mesh, make_block, use_cudnn_fusion, quantization, ep_overlap, kernel_axes
+):
+    """cudnn_native_weight_layout + fc2_native_weight_layout change parameter storage only: the
+    native block initializes the default layout's values, permuted, and gives the default
+    layout's output and gradients (mapped back). With the overlap the native layouts are what the
+    GEMMs read, so this checks both in-graph layout conversions; the default-layout step also runs
+    twice and must give a bitwise-identical output (run-to-run reproducibility). Kernel axes
+    without logical names (``()``) stay unpermuted."""
+    _skip_unless_overlap_available(ep_overlap, use_cudnn_fusion)
+    x = _make_inputs(jax.random.PRNGKey(46))
+    common = dict(
+        enable_ep_overlap=ep_overlap,
+        intermediate_size=OVERLAP_INTER if ep_overlap else INTER,
+        quantization_recipe=_quantization_recipe(quantization),
+        kernel_axes=kernel_axes,
+    )
+    results = {}
+    with _ctx(mesh):
+        x_sh = _shard_inputs(x, mesh)
+        for native in (False, True):
+            block = make_block(
+                cudnn_native_weight_layout=native, fc2_native_weight_layout=native, **common
+            )
+            variables = jax.jit(block.init)(jax.random.PRNGKey(47), x_sh)
+
+            def loss_fn(v, x, block=block):
+                out = block.apply(v, x)[0]
+                return jnp.mean(out.astype(jnp.float32) ** 2), out
+
+            step = jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True))
+            (_, out), (grads, grad_x) = step(variables, x_sh)
+            if ep_overlap:
+                _assert_overlap_ran(step.lower(variables, x_sh).as_text(), quantization)
+            if not native:
+                (_, out_again), _ = step(variables, x_sh)
+                np.testing.assert_array_equal(
+                    _to_global_numpy(out_again, mesh), _to_global_numpy(out, mesh)
+                )
+            results[native] = (
+                _default_layout_params(variables["params"], native, mesh),
+                _to_global_numpy(out, mesh).astype(np.float32),
+                _default_layout_params(grads["params"], native, mesh),
+                _to_global_numpy(grad_x, mesh).astype(np.float32),
+            )
+    (p0, out0, g0, gx0), (p1, out1, g1, gx1) = results[False], results[True]
+    for name in p0:
+        np.testing.assert_array_equal(p1[name], p0[name], err_msg=f"initial {name}")
+    np.testing.assert_array_equal(out1, out0)
+    tol = (OVERLAP_GRAD_TOLERANCE if ep_overlap else GRAD_FFN_TOLERANCE)[quantization]
+    for name in g0:
+        np.testing.assert_allclose(g1[name], g0[name], **tol, err_msg=f"d_{name}")
+    np.testing.assert_allclose(gx1, gx0, **tol, err_msg="d_x")
+
+
+@pytest.mark.skipif(not is_mxfp8_supported, reason=mxfp8_reason)
+def test_ep_overlap_quant_before_fsdp_ag(mesh, make_block, use_cudnn_fusion):
+    """MXFP8 overlap with quant_before_fsdp_ag: the expert weights, sharded over (ep, fsdp) in
+    the expert dimension, are quantized on their FSDP shards and gathered as MXFP8; the result
+    matches the overlap that gathers BF16 weights and quantizes after the gather."""
+    _skip_unless_overlap_available(True, use_cudnn_fusion)
+    if TP_SIZE != 1 or FSDP_SIZE < 2:
+        pytest.skip("needs single-axis EP and an FSDP axis (TE_EP_MOE_TP_SIZE=1)")
+    common = dict(
+        enable_ep_overlap=True,
+        intermediate_size=OVERLAP_INTER,
+        quantization_recipe=_quantization_recipe("mxfp8"),
+        kernel_axes=(("expert_weight_fsdp", None, None), ("expert_weight_fsdp", None, None)),
+    )
+    x = _make_inputs(jax.random.PRNGKey(48))
+    variables, ref_out, _, _ = _init_apply(make_block(**common), mesh, x, jax.random.PRNGKey(49))
+    block = make_block(quant_before_fsdp_ag=True, **common)
+    with _ctx(mesh):
+        x_sh = _shard_inputs(x, mesh)
+        apply_fn = jax.jit(block.apply)
+        _assert_overlap_ran(apply_fn.lower(variables, x_sh).as_text(), "mxfp8", ("fwd",))
+        out = apply_fn(variables, x_sh)[0]
+    np.testing.assert_allclose(
+        _to_global_numpy(out, mesh).astype(np.float32),
+        _to_global_numpy(ref_out, mesh).astype(np.float32),
+        **OVERLAP_FWD_TOLERANCE["mxfp8"],
+    )
+    ref_grads, ref_dx = _grad_step(make_block(**common), variables, mesh, x)
+    grads, dx = _grad_step(block, variables, mesh, x)
+    for name in ("wi", "wo"):
+        np.testing.assert_allclose(
+            _to_global_numpy(_unwrap(grads["params"][name]), mesh).astype(np.float32),
+            _to_global_numpy(_unwrap(ref_grads["params"][name]), mesh).astype(np.float32),
+            **OVERLAP_GRAD_TOLERANCE["mxfp8"],
+        )
+    np.testing.assert_allclose(
+        _to_global_numpy(dx, mesh).astype(np.float32),
+        _to_global_numpy(ref_dx, mesh).astype(np.float32),
+        **OVERLAP_GRAD_TOLERANCE["mxfp8"],
+    )
 
 
 @pytest.mark.skipif(not is_mxfp8_supported, reason=mxfp8_reason)

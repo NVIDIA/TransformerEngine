@@ -43,6 +43,31 @@ __all__ = [
 
 _atexit_registered = False
 
+# Forward dispatch/combine SM budget of the bootstrapped group (the smaller of the two); the
+# overlap path needs it > 0. None before bootstrap.
+_bootstrap_comm_sms = None
+# num_topk of the bootstrapped group (0 = unset; the overlap path needs the layer's top-k).
+_bootstrap_num_topk = 0
+# Whether the group was bootstrapped for the overlapped calls (ep_bootstrap(overlap=True)).
+_bootstrap_overlap = False
+
+
+def ep_overlap_group() -> bool:
+    """Whether the EP group was bootstrapped with ``overlap=True``."""
+    return _bootstrap_overlap
+
+
+def ep_overlap_num_topk() -> int:
+    """num_topk the EP group was bootstrapped with (0 = unset)."""
+    return _bootstrap_num_topk
+
+
+def ep_overlap_comm_sms() -> int:
+    """Communication SMs of the bootstrapped EP group (0: the overlap path cannot run)."""
+    if _bootstrap_comm_sms is None:
+        raise RuntimeError("EP overlap needs ep_bootstrap() first.")
+    return _bootstrap_comm_sms
+
 
 def _allgather_uid(uid_arr, world_size, uid_size):
     """Allgather UID bytes across all processes.
@@ -152,6 +177,7 @@ def ep_bootstrap(
     deterministic=True,
     num_topk=0,
     sm_config=None,
+    overlap=False,
 ):
     """Initialize the EP communicator. Call once per process before any EP op.
 
@@ -178,7 +204,8 @@ def ep_bootstrap(
         max_token_dtype: Widest dtype the group will dispatch; sizes staging buffers.
             Per-dispatch tensors may use any dtype with element size <= this.
         max_num_sms: SM budget for the forward dispatch/combine kernels, which the backward
-            ones inherit; 0 = left to NCCL EP. Mutually exclusive with sm_config.
+            ones inherit; 0 = left to NCCL EP. Mutually exclusive with sm_config. The MoE
+            block's EP/GEMM overlap path (``enable_ep_overlap``) needs an explicit budget > 0.
         drop_on_overflow: Drop tokens exceeding recv_capacity_per_rank instead of
             trapping on overflow. Dropped tokens are still counted in
             total_recv_tokens, so callers can detect overflow from it. Unused
@@ -190,9 +217,14 @@ def ep_bootstrap(
             remat policy. Set False for up to ~4% faster dispatch when running
             without remat or with full remat. Unused at EP=1.
         num_topk: Max per-token top-k the group will use; sizes NCCL EP internal
-            buffers and lets NCCL EP pick its HT algorithm. 0 = unset.
+            buffers and lets NCCL EP pick its HT algorithm. 0 = unset. Required by the
+            MoE block's EP/GEMM overlap path (``enable_ep_overlap``): it lets NCCL EP select the
+            HT pull-push flow whose readiness signals the overlapped GEMMs follow.
         sm_config: EpSmConfig setting the SM budgets of the NCCL EP kernels; zero budgets
             are left to NCCL EP (see EpSmConfig).
+        overlap: Set when a MoE layer runs the EP/GEMM overlap (``enable_ep_overlap``) on this
+            group. With ``deterministic``, it makes NCCL EP exchange the routing metadata in the
+            fixed (scan) order the overlapped weight gradients need. Required by the overlap path.
     """
     if mesh_resource is not None and not isinstance(mesh_resource, MeshResource):
         raise TypeError("mesh_resource must be a MeshResource or None.")
@@ -204,6 +236,12 @@ def ep_bootstrap(
     sm_kwargs = {name: int(value) for name, value in asdict(sm_config).items()}
     if rank is None:
         rank = jax.process_index()
+    global _bootstrap_comm_sms, _bootstrap_num_topk, _bootstrap_overlap
+    _bootstrap_num_topk = int(num_topk)
+    _bootstrap_comm_sms = min(
+        int(sm_config.dispatch_fwd_num_sms), int(sm_config.combine_fwd_num_sms)
+    )
+    _bootstrap_overlap = bool(overlap)
 
     resource = global_mesh_resource() if mesh_resource is None else mesh_resource
     ep_resource = resource.ep_resource
@@ -281,6 +319,7 @@ def ep_bootstrap(
             deterministic=bool(deterministic),
             num_topk=int(num_topk),
             **sm_kwargs,
+            overlap=bool(overlap),
         )
         tex.ep.set_ep_config(tex.ep.EpConfig(**common_cfg))
         # Initialize EPBackend now so trace-time handle_mem_size finds it ready.
@@ -317,6 +356,7 @@ def ep_bootstrap(
         deterministic=bool(deterministic),
         num_topk=int(num_topk),
         **sm_kwargs,
+        overlap=bool(overlap),
     )
 
     # Release the C++ anchor at interpreter shutdown so RAII can tear down NCCL.
@@ -348,12 +388,19 @@ def ep_finalize():
 
     Calling this before bootstrap or after an earlier finalize is a no-op.
     """
+    global _bootstrap_comm_sms, _bootstrap_overlap
     try:
         ep_size = tex.ep.get_ep_config().ep_size
     except RuntimeError:
         # No configuration means there is no initialized EP state to finalize.
         return
     jax.clear_caches()
+    _bootstrap_comm_sms = None
+    _bootstrap_overlap = False
+    # The overlap's per-layer workspace size (ep_overlap_prepare) is per EP group.
+    from .cpp_extensions.ep_overlap import ep_overlap_prepare
+
+    ep_overlap_prepare.cache_clear()
     # EP=1 never initialized the C++/NCCL backend.
     if ep_size > 1:
         transformer_engine_jax.release_ep_resources()

@@ -69,6 +69,20 @@ class PythonGCPause {
   bool active_;
 };
 
+// Held while TE calls into Python to compile or query a CuTeDSL kernel, process-wide: CuTeDSL's
+// compile keeps global state (its AST preprocessor's session), so two compiles must not run at
+// once, also for different kernels. Recursive: a cache that holds it may call
+// TVMFFICentral::load_tvm_ffi_function. Process lifetime, as the kernel caches.
+inline std::recursive_mutex &cutedsl_python_mutex() {
+  static auto *mutex = new std::recursive_mutex();
+  return *mutex;
+}
+
+// Locks *lock (over cutedsl_python_mutex(), not yet owning it). If the mutex is taken and this
+// thread holds the GIL, releases the GIL while it waits and takes it back after: the holder may
+// need the GIL to finish. Defined in init_python.cpp.
+void lock_releasing_gil(std::unique_lock<std::recursive_mutex> *lock);
+
 inline DLDataType convert_to_dltype(NVTEDType type) {
   switch (type) {
     case kNVTEFloat32:
@@ -296,6 +310,8 @@ class TVMFFICentral {
     const std::string key = cfg.to_key();
     bool success = false;
     {
+      std::unique_lock<std::recursive_mutex> python_lock(cutedsl_python_mutex(), std::defer_lock);
+      lock_releasing_gil(&python_lock);
       PythonGCPause gc_pause;
       success = cfg.retrieve_func_from_python(key);
     }

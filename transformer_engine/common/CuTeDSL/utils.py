@@ -32,6 +32,10 @@ _STR_FROM_CUTLASS_DTYPE = {v: k for k, v in _CUTLASS_DTYPE_FROM_STR.items()}
 DELAYED_TENSOR_SCALING = 0
 MXFP8_1D_SCALING = 1
 
+# Integer dtypes, mirroring the C NVTEDType enum (transformer_engine.h).
+INT32 = 2
+INT64 = 3
+
 logger = logging.getLogger("transformer_engine.cutedsl.utils")
 
 

@@ -31,20 +31,31 @@ __device__ void apply_fills(const WorkspaceInit& init) {
   }
 }
 
+// Entry i of an int32 or int64 expert layout vector, widened to int64.
+__device__ int64_t load_layout(const void* v, int64_t i, bool int64) {
+  return int64 ? static_cast<const int64_t*>(v)[i] : static_cast<const int32_t*>(v)[i];
+}
+
 // Block 0 only: the total of the expert layout, then the requant offsets scaled from it.
 __device__ void finish_expert_layout(const WorkspaceInit& init) {
   const int tid = threadIdx.x;
   const int64_t num_experts = init.num_experts;
+  const bool int64 = init.offsets_dtype == DType::kInt64;
   // TODO(phuonguyen): drop padded_counts + requant_offsets once NCCL EP outputs the final
   // post-drop num total recv tokens, and read the row ends straight from NCCL EP.
   if (init.padded_counts != nullptr && tid == 0) {
-    init.expert_offsets[num_experts] =
-        init.expert_offsets[num_experts - 1] + init.padded_counts[num_experts - 1];
+    const int64_t total = load_layout(init.expert_offsets, num_experts - 1, int64) +
+                          load_layout(init.padded_counts, num_experts - 1, int64);
+    if (int64) {
+      static_cast<int64_t*>(init.expert_offsets)[num_experts] = total;
+    } else {
+      static_cast<int32_t*>(init.expert_offsets)[num_experts] = static_cast<int32_t>(total);
+    }
   }
   if (init.requant_offsets != nullptr) {
     __syncthreads();
     for (int64_t e = tid; e <= num_experts; e += kThreads) {
-      init.requant_offsets[e] = init.expert_offsets[e] * init.requant_cols;
+      init.requant_offsets[e] = load_layout(init.expert_offsets, e, int64) * init.requant_cols;
     }
   }
 }
