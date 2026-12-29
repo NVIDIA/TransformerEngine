@@ -106,7 +106,7 @@ __device__ __forceinline__ e8m0_t float_to_e8m0(float val) {
 __device__ __forceinline__ void reduce_sync_max_abs_f32(float &out, float const &in) {
   constexpr bool is_sm_100f = NVTE_CUDA_ARCH_MATCHES(ptx::FamilySpecific<100>);
   if constexpr (is_sm_100f) {
-    asm volatile("redux.sync.max.abs.f32 %0, %1, 0xFFFFFFFF;" : "=f"(out) : "f"(in));
+    asm volatile("redux.sync.max.abs.NaN.f32 %0, %1, 0xFFFFFFFF;" : "=f"(out) : "f"(in));
   } else {
     asm volatile(
         "{\n\t"
