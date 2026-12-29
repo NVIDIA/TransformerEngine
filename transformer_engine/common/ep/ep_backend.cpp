@@ -152,11 +152,12 @@ struct SignalDesc {
   }
 };
 
-// NCCL EP returns ncclInvalidUsage for a signaled call on a group of more than one LSA team.
+// Invalid usage includes unsupported topology and per-call scheduling constraints.
 void check_signaled_call(ncclResult_t status, bool signaled, const char* call) {
   NVTE_CHECK(!signaled || status != ncclInvalidUsage, "NCCL EP rejected the signaled ", call,
-             " (invalid usage): the overlapped EP ops need the EP group within one NVLink domain "
-             "(one LSA team); NCCL EP prints the cause to stderr");
+             " (invalid usage): check the EP topology and call configuration. Overlapped EP "
+             "requires one NVLink domain (one LSA team), and shared work before reduction requires "
+             "an unsplit DIRECT push. NCCL EP prints the specific cause to stderr");
   NVTE_CHECK_NCCL(status);
 }
 
@@ -803,10 +804,33 @@ void EPBackend::prepare_and_dispatch(
                         dispatch_signal, stream);
 }
 
+void EPBackend::validate_combine_config(NVTETensor handle_mem, const NVTETensor expert_out,
+                                        NVTETensor result, const EpSignal& combine_signal,
+                                        const NVTEEpLayerConfig& layer_cfg,
+                                        const ncclEpCombineConfig_t& config) {
+  NVTE_CHECK(nccl_ep::supports_shared_combine(),
+             "Forward combine scheduling requires a matching NCCL EP V3 runtime");
+  NVTEShape shape;
+  ncclEpTensor_t tokens = make_nccl_ep_tensor(expert_out, shape);
+  ncclEpCombineInputs_t inputs = NCCL_EP_COMBINE_INPUTS_INIT;
+  inputs.tokens = &tokens;
+  SignalDesc signal;
+  inputs.combine_signal = signal.attach(&combine_signal, false, "combine preflight");
+  void* hm_ptr = handle_mem_ptr(handle_mem);
+  const int num_tokens = static_cast<int>(nvte_tensor_shape(result).data[0]);
+  std::lock_guard<std::mutex> lock(mutex_);
+  NVTE_CHECK(initialized_, "EPBackend not initialized");
+  ncclEpHandle_t h =
+      import_handle_locked(hm_ptr, nvte_tensor_size_bytes(handle_mem), num_tokens, layer_cfg);
+  ScopedHandle guard(h);
+  check_signaled_call(nccl_ep::validate_combine_config(h, &inputs, &config), true,
+                      "forward combine preflight");
+}
+
 void EPBackend::combine(NVTETensor handle_mem, const NVTETensor expert_out,
                         const NVTECommWindow& expert_out_win, NVTETensor result,
                         const EpSignal* combine_signal, const NVTEEpLayerConfig& layer_cfg,
-                        cudaStream_t stream) {
+                        cudaStream_t stream, const ncclEpCombineConfig_t* config) {
   void* hm_ptr = handle_mem_ptr(handle_mem);
   NVTE_CHECK(nvte_tensor_shape(expert_out).ndim == 2, "expert_out must be 2D [recv_T, hidden_dim]");
   NVTE_CHECK(nvte_tensor_shape(result).ndim == 2, "result must be 2D [T, hidden_dim]");
@@ -833,7 +857,7 @@ void EPBackend::combine(NVTETensor handle_mem, const NVTETensor expert_out,
   ncclEpHandle_t h =
       import_handle_locked(hm_ptr, nvte_tensor_size_bytes(handle_mem), num_tokens, layer_cfg);
   ScopedHandle guard(h);
-  check_signaled_call(nccl_ep::combine(h, &in_struct, &out_struct, /*config=*/nullptr, stream),
+  check_signaled_call(nccl_ep::combine(h, &in_struct, &out_struct, config, stream),
                       combine_signal != nullptr, "combine");
 }
 
@@ -841,7 +865,17 @@ void EPBackend::dispatch_bwd(NVTETensor handle_mem, const NVTETensor grad,
                              const NVTECommWindow& grad_win, const NVTETensor g_recv_topk_weights,
                              const NVTECommWindow& g_recv_topk_weights_win, NVTETensor grad_tokens,
                              NVTETensor grad_topk_weights, const EpSignal* combine_signal,
-                             const NVTEEpLayerConfig& layer_cfg, cudaStream_t stream) {
+                             const NVTEEpLayerConfig& layer_cfg, cudaStream_t stream,
+                             int reduce_sms, bool release_dependents) {
+  NVTE_CHECK(reduce_sms >= 0, "backward combine SM budget must be nonnegative");
+  if (reduce_sms != 0 || release_dependents) {
+    NVTE_CHECK(combine_signal == nullptr,
+               "backward reduction controls require an unsignaled combine");
+    NVTE_CHECK(
+        nccl_ep::combine_config_size() >= NCCL_EP_COMBINE_CONFIG_V3_SIZE,
+        "The loaded NCCL EP runtime does not support backward reduction controls; "
+        "install the matching NCCL EP library or disable shared backward PDL and its budget");
+  }
   void* hm_ptr = handle_mem_ptr(handle_mem);
   const int num_tokens = static_cast<int>(nvte_tensor_shape(grad_tokens).data[0]);
   NVTE_CHECK(nvte_tensor_shape(grad).ndim == 2, "grad must be 2D [recv_capacity, hidden_dim]");
@@ -873,7 +907,11 @@ void EPBackend::dispatch_bwd(NVTETensor handle_mem, const NVTETensor grad,
   out_struct.topk_weights = &nccl_w_out;
 
   ncclEpCombineConfig_t cfg = NCCL_EP_COMBINE_CONFIG_INIT;
+  cfg.size = (reduce_sms || release_dependents) ? NCCL_EP_COMBINE_CONFIG_V3_SIZE
+                                                : NCCL_EP_COMBINE_CONFIG_V2_SIZE;
   cfg.pass_direction = NCCL_EP_BWD_PASS;
+  cfg.backward_reduce_num_sms = static_cast<unsigned int>(reduce_sms);
+  cfg.backward_reduce_launch_dependents = release_dependents ? 1u : 0u;
 
   std::lock_guard<std::mutex> lock(mutex_);
   NVTE_CHECK(initialized_, "EPBackend not initialized");

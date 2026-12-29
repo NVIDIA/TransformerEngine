@@ -154,14 +154,27 @@ void call_every_c_api_function(void) {
   nvte_ep_combine_bwd_v2(NULL, NULL, window, NULL, window, NULL, NULL);
 
   /* ep_gemm.h */
-  nvte_ep_dispatch_gemm_fwd(NULL, NULL, NULL, window, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-                            NULL, NULL, NVTE_EP_ACTIVATION_SWIGLU, NULL, NULL, NULL);
+  nvte_ep_dispatch_gemm_fwd(NULL, NULL, NULL, window, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                            NULL, NULL, NULL, NVTE_EP_ACTIVATION_SWIGLU, NULL, NULL, NULL);
   nvte_ep_combine_gemm_fwd(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
   nvte_ep_combine_gemm_bwd(NULL, NULL, window, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
                            NULL, 0, NULL, NVTE_EP_ACTIVATION_SWIGLU, NULL, NULL, NULL);
   nvte_ep_dispatch_gemm_bwd(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL,
                             NULL, NULL, NULL);
   nvte_ep_overlap_workspace_size(0, 0, 0, 0, 0, 0, NULL, NULL);
+
+  nvte_ep_dispatch_gemm_fwd_with_shared(NULL, NULL, NULL, window, NULL, NULL, NULL, NULL, NULL,
+                                        NULL, NULL, NULL, NULL, NULL, NVTE_EP_ACTIVATION_SWIGLU,
+                                        NULL, NULL, NULL, NULL);
+  nvte_ep_combine_gemm_fwd_with_shared(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                                       NULL, NULL);
+  nvte_ep_combine_gemm_bwd_with_shared(NULL, NULL, window, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                                       NULL, NULL, NULL, 0, NULL, NVTE_EP_ACTIVATION_SWIGLU, NULL,
+                                       NULL, NULL, NULL);
+  nvte_ep_dispatch_gemm_bwd_with_shared(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                                        0, NULL, NULL, NULL, NULL, NULL);
+  nvte_ep_supports_shared_combine();
+  nvte_ep_shared_workspace_size(0, 0, 0, 0, 0, 0, 0.0f);
 
   /* fused_attn.h */
   nvte_get_qkv_layout_group(0);

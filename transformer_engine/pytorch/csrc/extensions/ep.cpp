@@ -17,9 +17,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -66,7 +68,7 @@ bool g_ep_initialized = false;
 std::atomic<bool> g_zero_copy_enabled{false};
 
 // Sizing arguments and every layer and overlap config field of nvte_ep_overlap_workspace_size.
-using OverlapWorkspaceKey = std::array<int64_t, 11>;
+using OverlapWorkspaceKey = std::array<int64_t, 16>;
 // nvte_ep_overlap_workspace_size of the bootstrapped group by key; cleared by ep_finalize.
 std::map<OverlapWorkspaceKey, size_t> g_overlap_workspace_bytes;
 std::mutex g_overlap_workspace_mutex;
@@ -430,13 +432,21 @@ NVTEEpLayerConfig make_layer_cfg(int64_t top_k, int64_t dispatch_output_per_expe
   };
 }
 
-NVTEEpOverlapConfig make_overlap_cfg(int64_t combine_chunk_hidden, bool glu_gate_then_up = false) {
+NVTEEpOverlapConfig make_overlap_cfg(int64_t combine_chunk_hidden, bool glu_gate_then_up = false,
+                                     float swiglu_limit = 0.0f,
+
+                                     const std::string& activation = "swiglu",
+                                     bool probability_in_fc2 = false) {
   NVTE_CHECK(combine_chunk_hidden >= 0 && combine_chunk_hidden <= std::numeric_limits<int>::max(),
              "combine_chunk_hidden out of range: ", combine_chunk_hidden);
+  NVTE_CHECK(activation == "swiglu" || activation == "situglu", "unsupported EP activation");
   return NVTEEpOverlapConfig{
       .struct_size = sizeof(NVTEEpOverlapConfig),
       .combine_chunk_hidden = static_cast<int>(combine_chunk_hidden),
       .glu_gate_then_up = glu_gate_then_up ? 1 : 0,
+      .swiglu_limit = swiglu_limit,
+      .activation = activation == "situglu" ? NVTE_EP_ACTIVATION_SITU : NVTE_EP_ACTIVATION_SWIGLU,
+      .probability_in_fc2 = probability_in_fc2 ? 1 : 0,
   };
 }
 
@@ -888,7 +898,9 @@ at::Tensor allocate_overlap_workspace(int64_t hidden_dim, int64_t ffn_dim,
                                       const NVTEEpOverlapConfig& overlap_cfg,
                                       const at::Tensor& like) {
   static_assert(sizeof(NVTEEpLayerConfig) == 32, "key every NVTEEpLayerConfig field");
-  static_assert(sizeof(NVTEEpOverlapConfig) == 16, "key every NVTEEpOverlapConfig field");
+  static_assert(sizeof(NVTEEpOverlapConfig) == 40, "key every NVTEEpOverlapConfig field");
+  uint32_t swiglu_limit_bits;
+  std::memcpy(&swiglu_limit_bits, &overlap_cfg.swiglu_limit, sizeof(swiglu_limit_bits));
   const OverlapWorkspaceKey key{
       hidden_dim,
       ffn_dim,
@@ -900,7 +912,12 @@ at::Tensor allocate_overlap_workspace(int64_t hidden_dim, int64_t ffn_dim,
       static_cast<int64_t>(layer_cfg.dispatch_output_per_expert_alignment),
       layer_cfg.topk_idx_dtype,
       overlap_cfg.combine_chunk_hidden,
-      overlap_cfg.glu_gate_then_up};
+      overlap_cfg.glu_gate_then_up,
+      swiglu_limit_bits,
+      overlap_cfg.activation,
+      overlap_cfg.probability_in_fc2,
+      overlap_cfg.combine_reduce_sms,
+      overlap_cfg.combine_bwd_reduce_sms};
   size_t bytes = 0;
   {
     std::lock_guard<std::mutex> lock(g_overlap_workspace_mutex);
@@ -1004,6 +1021,74 @@ py::tuple ep_mxfp8_weight_operands(const py::object& weight, const py::object& q
                         columnwise ? make_operand(false) : py::object(py::none()));
 }
 
+// The frontend owns scratch and tensor handles. Common code validates dimensions, initializes
+// metadata before the routed chain, and schedules the local kernels on the same current stream.
+class SharedExpertTensors {
+ public:
+  struct Operand {
+    const char* name;
+    std::optional<at::Tensor> tensor;
+    NVTETensor NVTEEpSharedExpert::*field;
+  };
+
+  SharedExpertTensors(int stage, std::initializer_list<Operand> operands, bool use_pdl,
+                      int64_t max_active_clusters, float swiglu_limit,
+                      const NVTEEpSharedExpert* deferred_fc1 = nullptr,
+                      bool atomic_counter_claim = false) {
+    size_t present = 0;
+    for (const auto& item : operands) present += item.tensor.has_value();
+    NVTE_CHECK(present != 0 || !atomic_counter_claim,
+               "shared execution options require shared operands");
+    if (present == 0) return;
+    NVTE_CHECK(present == operands.size(), "shared operands must be supplied together");
+    NVTE_CHECK(max_active_clusters > 0 && max_active_clusters <= INT_MAX,
+               "shared_max_active_clusters must be a positive int32");
+    tensors_.reserve(operands.size() + 1);
+    desc_.struct_size = sizeof(desc_);
+    desc_.use_pdl = use_pdl;
+    desc_.max_active_clusters = static_cast<int>(max_active_clusters);
+    desc_.swiglu_limit = swiglu_limit;
+    desc_.deferred_fc1 = deferred_fc1;
+    desc_.atomic_counter_claim = atomic_counter_claim;
+    for (const auto& item : operands) {
+      const auto& tensor = *item.tensor;
+      check_cuda_operands({{item.name, operand(tensor)}});
+      NVTE_CHECK(tensor.is_contiguous() && tensor.scalar_type() == at::kBFloat16, item.name,
+                 " must be a contiguous BF16 tensor");
+      tensors_.push_back(makeTransformerEngineTensor(tensor));
+      desc_.*(item.field) = tensors_.back().data();
+    }
+    const NVTEShape weight_shape = nvte_tensor_shape(desc_.weight);
+    NVTE_CHECK(weight_shape.ndim == 3 && weight_shape.data[0] == 1,
+               "shared_weight must be [1, output, input]");
+    const bool fc1 = stage == 0 || stage == 3;
+    const size_t hidden = weight_shape.data[fc1 ? 2 : 1];
+    const size_t ffn = fc1 ? weight_shape.data[1] / 2 : weight_shape.data[2];
+    NVTETensor input = fc1 ? desc_.input : stage == 1 ? desc_.act : desc_.grad_output;
+    const NVTEShape input_shape = nvte_tensor_shape(input);
+    NVTE_CHECK(input_shape.ndim == 2, "shared input must be [T, channels]");
+    size_t bytes;
+    {
+      py::gil_scoped_release release;
+      bytes = nvte_ep_shared_workspace_size(stage, input_shape.data[0], hidden, ffn,
+                                            desc_.max_active_clusters, use_pdl, swiglu_limit);
+    }
+    workspace_ = at::empty({static_cast<int64_t>(bytes)},
+                           operands.begin()->tensor->options().dtype(at::kByte));
+    tensors_.push_back(makeTransformerEngineTensor(workspace_));
+    desc_.workspace = tensors_.back().data();
+    enabled_ = true;
+  }
+
+  const NVTEEpSharedExpert* data() const { return enabled_ ? &desc_ : nullptr; }
+
+ private:
+  bool enabled_ = false;
+  NVTEEpSharedExpert desc_{};
+  std::vector<TensorWrapper> tensors_;
+  at::Tensor workspace_;
+};
+
 // MXFP8 operands are MXFP8 tensors (their data, scales and scale layout travel with them), BF16
 // ones torch tensors; every operand of a call is of the one kind. The weights are
 // [experts, out_features, in_features]. The call allocates and returns the recv tokens, recv
@@ -1013,16 +1098,22 @@ py::tuple ep_mxfp8_weight_operands(const py::object& weight, const py::object& q
 // total_recv_tokens, pinned host memory, once counts_ready, an event recorded after it, completes.
 // The recv tokens and the activation output are MXFP8 tensors of the given quantizers, or BF16
 // when those are None. With transport_quantizer, BF16 tokens are quantized here (transport_input).
-py::tuple ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::object tokens,
-                               at::Tensor topk_weights, py::object weight,
-                               at::Tensor tokens_per_expert, at::Tensor expert_token_offsets,
-                               int64_t top_k, int64_t dispatch_output_per_expert_alignment,
-                               at::Tensor total_recv_tokens, std::optional<int64_t> recv_rows,
-                               py::object recv_quantizer, py::object act_quantizer, bool symm_input,
-                               bool glu_gate_then_up, py::object transport_quantizer,
-                               py::object transport_out, py::object counts_ready,
-                               int64_t combine_chunk_hidden) {
+py::tuple ep_dispatch_gemm_fwd(
+    at::Tensor handle_mem, at::Tensor topk_idx, py::object tokens, at::Tensor topk_weights,
+    py::object weight, at::Tensor tokens_per_expert, at::Tensor expert_token_offsets, int64_t top_k,
+    int64_t dispatch_output_per_expert_alignment, at::Tensor total_recv_tokens,
+    std::optional<int64_t> recv_rows, py::object recv_quantizer, py::object act_quantizer,
+    bool symm_input, bool glu_gate_then_up, py::object transport_quantizer,
+    py::object transport_out, py::object counts_ready, int64_t combine_chunk_hidden,
+    float swiglu_limit, const std::string& activation, bool probability_in_fc2,
+    std::optional<at::Tensor> shared_x, std::optional<at::Tensor> shared_weight,
+    std::optional<at::Tensor> shared_gate_up, std::optional<at::Tensor> shared_act,
+    bool shared_use_pdl, int64_t shared_max_active_clusters, bool shared_atomic_counter_claim) {
   init_extension();
+  NVTE_CHECK(!shared_atomic_counter_claim ||
+                 (shared_x.has_value() && shared_weight.has_value() && shared_gate_up.has_value() &&
+                  shared_act.has_value() && !is_mxfp8_object(tokens) && !is_mxfp8_object(weight)),
+             "shared_atomic_counter_claim requires complete BF16 shared FC1 operands");
   check_cuda_operands({{"handle_mem", operand(handle_mem)},
                        {"topk_idx", operand(topk_idx)},
                        {"topk_weights", operand(topk_weights)},
@@ -1106,20 +1197,30 @@ py::tuple ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::o
   const NVTECommWindow tokens_win = symm_input ? make_input_window(tokens) : kNoWindow;
   auto layer_cfg = make_layer_cfg(top_k, dispatch_output_per_expert_alignment,
                                   get_contiguous_topk_idx_te_dtype(topk_idx));
-  const auto overlap_cfg = make_overlap_cfg(combine_chunk_hidden, glu_gate_then_up);
+  const auto overlap_cfg = make_overlap_cfg(combine_chunk_hidden, glu_gate_then_up, swiglu_limit,
+                                            activation, probability_in_fc2);
   // Forward: no weight gradient.
   auto workspace_t = allocate_overlap_workspace(hidden, ffn, num_experts, rows, false, mxfp8,
                                                 layer_cfg, overlap_cfg, tokens_per_expert);
   auto workspace_te = makeTransformerEngineTensor(workspace_t);
+  SharedExpertTensors shared(0,
+                             {{"shared_x", shared_x, &NVTEEpSharedExpert::input},
+                              {"shared_weight", shared_weight, &NVTEEpSharedExpert::weight},
+                              {"shared_gate_up", shared_gate_up, &NVTEEpSharedExpert::gate_up},
+                              {"shared_act", shared_act, &NVTEEpSharedExpert::act}},
+                             shared_use_pdl, shared_max_active_clusters, swiglu_limit, nullptr,
+                             shared_atomic_counter_claim);
+
   {
     py::gil_scoped_release release;
-    nvte_ep_dispatch_gemm_fwd(handle_mem_te.data(), topk_idx_te.data(), tokens_te.data(),
-                              tokens_win, topk_weights_te.data(), weight_te.data(),
-                              recv_tokens_te.data(), recv_topk_weights_te.data(),
-                              gemm_out_te.data(), act_out_te.data(), tokens_per_expert_te.data(),
-                              expert_token_offsets_te.data(),
-                              eager ? nullptr : total_recv_tokens_te.data(), workspace_te.data(),
-                              NVTE_EP_ACTIVATION_SWIGLU, &layer_cfg, &overlap_cfg, stream);
+    nvte_ep_dispatch_gemm_fwd_with_shared(
+        handle_mem_te.data(), topk_idx_te.data(), tokens_te.data(), tokens_win,
+        topk_weights_te.data(), weight_te.data(), recv_tokens_te.data(),
+        recv_topk_weights_te.data(), gemm_out_te.data(), act_out_te.data(),
+        tokens_per_expert_te.data(), expert_token_offsets_te.data(),
+        eager ? nullptr : total_recv_tokens_te.data(), workspace_te.data(),
+        static_cast<NVTEEpActivation>(overlap_cfg.activation), &layer_cfg, &overlap_cfg,
+        shared.data(), stream);
   }
   return py::make_tuple(recv_tokens, recv_topk_weights, gemm_out, act_out);
 }
@@ -1128,8 +1229,31 @@ void ep_combine_gemm_fwd(at::Tensor handle_mem, py::object gemm_in, at::Tensor e
                          py::object weight, at::Tensor expert_out, at::Tensor result, int64_t top_k,
                          int64_t dispatch_output_per_expert_alignment,
                          at::ScalarType topk_idx_dtype, std::optional<at::Tensor> recv_topk_weights,
-                         int64_t combine_chunk_hidden) {
+                         int64_t combine_chunk_hidden, std::optional<at::Tensor> shared_act,
+                         std::optional<at::Tensor> shared_weight,
+                         std::optional<at::Tensor> shared_out, bool shared_use_pdl,
+                         int64_t shared_max_active_clusters, int64_t combine_reduce_sms,
+                         std::optional<at::Tensor> shared_fc1_x,
+                         std::optional<at::Tensor> shared_fc1_weight,
+                         std::optional<at::Tensor> shared_fc1_gate_up, bool shared_fc1_use_pdl,
+                         int64_t shared_fc1_max_active_clusters, float shared_fc1_swiglu_limit,
+                         bool shared_fc1_atomic_counter_claim) {
   init_extension();
+  const bool defer_fc1 =
+      shared_fc1_x.has_value() || shared_fc1_weight.has_value() || shared_fc1_gate_up.has_value();
+  NVTE_CHECK(!shared_fc1_atomic_counter_claim || defer_fc1,
+             "shared FC1 atomic scheduling requires deferred shared FC1 operands");
+  if (defer_fc1) {
+    NVTE_CHECK(shared_fc1_x.has_value() && shared_fc1_weight.has_value() &&
+                   shared_fc1_gate_up.has_value() && shared_act.has_value() &&
+                   shared_weight.has_value() && shared_out.has_value(),
+               "deferred shared FC1 requires complete FC1 and FC2 operands");
+    NVTE_CHECK(shared_fc1_use_pdl, "deferred shared FC1 requires shared_fc1_use_pdl=True");
+    NVTE_CHECK(!shared_use_pdl,
+               "deferred shared FC1 requires shared_use_pdl=False for its dependent FC2");
+    NVTE_CHECK(!is_mxfp8_object(gemm_in) && !is_mxfp8_object(weight),
+               "deferred shared FC1 requires BF16 routed operands");
+  }
   check_cuda_operands({{"handle_mem", operand(handle_mem)},
                        {"expert_token_offsets", operand(expert_token_offsets)},
                        {"expert_out", operand(expert_out)},
@@ -1160,17 +1284,35 @@ void ep_combine_gemm_fwd(at::Tensor handle_mem, py::object gemm_in, at::Tensor e
   auto result_te = makeTransformerEngineTensor(result);
   auto layer_cfg = make_layer_cfg(top_k, dispatch_output_per_expert_alignment,
                                   get_topk_idx_te_dtype(topk_idx_dtype));
-  const auto overlap_cfg = make_overlap_cfg(combine_chunk_hidden);
+  auto overlap_cfg = make_overlap_cfg(combine_chunk_hidden);
+  NVTE_CHECK(combine_reduce_sms >= 0 && combine_reduce_sms <= std::numeric_limits<int>::max(),
+             "combine_reduce_sms must be a nonnegative int32 value");
+  overlap_cfg.combine_reduce_sms = static_cast<int>(combine_reduce_sms);
   // FC2 weight is [experts, hidden, ffn]; the combine GEMM has no weight gradient.
   auto workspace_t = allocate_overlap_workspace(
       weight_shape.data[1], weight_shape.data[2], weight_shape.data[0], gemm_in_shape.data[0],
       false, mxfp8, layer_cfg, overlap_cfg, expert_token_offsets);
   auto workspace_te = makeTransformerEngineTensor(workspace_t);
+  SharedExpertTensors shared_fc1(
+      0,
+      {{"shared_fc1_x", shared_fc1_x, &NVTEEpSharedExpert::input},
+       {"shared_fc1_weight", shared_fc1_weight, &NVTEEpSharedExpert::weight},
+       {"shared_fc1_gate_up", shared_fc1_gate_up, &NVTEEpSharedExpert::gate_up},
+       {"shared_fc1_act", defer_fc1 ? shared_act : std::nullopt, &NVTEEpSharedExpert::act}},
+      shared_fc1_use_pdl, shared_fc1_max_active_clusters, shared_fc1_swiglu_limit, nullptr,
+      shared_fc1_atomic_counter_claim);
+  SharedExpertTensors shared(1,
+                             {{"shared_act", shared_act, &NVTEEpSharedExpert::act},
+                              {"shared_weight", shared_weight, &NVTEEpSharedExpert::weight},
+                              {"shared_out", shared_out, &NVTEEpSharedExpert::output}},
+                             shared_use_pdl, shared_max_active_clusters, 0.0f, shared_fc1.data());
+
   py::gil_scoped_release release;
-  nvte_ep_combine_gemm_fwd(handle_mem_te.data(), gemm_in_te.data(),
-                           recv_topk_weights.has_value() ? recv_topk_weights_te.data() : nullptr,
-                           expert_token_offsets_te.data(), weight_te.data(), expert_out_te.data(),
-                           result_te.data(), workspace_te.data(), &layer_cfg, &overlap_cfg, stream);
+  nvte_ep_combine_gemm_fwd_with_shared(
+      handle_mem_te.data(), gemm_in_te.data(),
+      recv_topk_weights.has_value() ? recv_topk_weights_te.data() : nullptr,
+      expert_token_offsets_te.data(), weight_te.data(), expert_out_te.data(), result_te.data(),
+      workspace_te.data(), &layer_cfg, &overlap_cfg, shared.data(), stream);
 }
 
 // MXFP8: the weight and act_out are columnwise with GEMM-swizzled scales; grad_result is rowwise
@@ -1178,16 +1320,19 @@ void ep_combine_gemm_fwd(at::Tensor handle_mem, py::object gemm_in, at::Tensor e
 // gradient is computed, and grad_gemm_out rowwise with swizzled scales. The columnwise
 // grad_gemm_out and act_out, the weight gradient operands, are written when given. With
 // transport_quantizer, a BF16 grad_result is quantized here (transport_input).
-void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tensor gemm_out,
-                         at::Tensor recv_topk_weights, at::Tensor expert_token_offsets,
-                         py::object weight, py::object grad_expert_out, py::object grad_gemm_out,
-                         at::Tensor grad_recv_topk_weights, int64_t top_k,
-                         int64_t dispatch_output_per_expert_alignment,
-                         at::ScalarType topk_idx_dtype, std::optional<py::object> act_out,
-                         std::optional<py::object> wgrad_input,
-                         std::optional<at::Tensor> weight_grad, bool accumulate_weight_grad,
-                         bool symm_input, bool glu_gate_then_up, py::object transport_quantizer,
-                         py::object transport_out, int64_t combine_chunk_hidden) {
+void ep_combine_gemm_bwd(
+    at::Tensor handle_mem, py::object grad_result, at::Tensor gemm_out,
+    at::Tensor recv_topk_weights, at::Tensor expert_token_offsets, py::object weight,
+    py::object grad_expert_out, py::object grad_gemm_out, at::Tensor grad_recv_topk_weights,
+    int64_t top_k, int64_t dispatch_output_per_expert_alignment, at::ScalarType topk_idx_dtype,
+    std::optional<py::object> act_out, std::optional<py::object> wgrad_input,
+    std::optional<at::Tensor> weight_grad, bool accumulate_weight_grad, bool symm_input,
+    bool glu_gate_then_up, py::object transport_quantizer, py::object transport_out,
+    int64_t combine_chunk_hidden, float swiglu_limit, const std::string& activation,
+    std::optional<at::Tensor> shared_grad_out, std::optional<at::Tensor> shared_weight,
+    std::optional<at::Tensor> shared_gate_up, std::optional<at::Tensor> shared_act,
+    std::optional<at::Tensor> shared_grad_gate_up, std::optional<at::Tensor> shared_weight_grad,
+    bool shared_use_pdl, int64_t shared_max_active_clusters) {
   init_extension();
   check_cuda_operands({{"handle_mem", operand(handle_mem)},
                        {"gemm_out", operand(gemm_out)},
@@ -1205,8 +1350,8 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
   auto stream = at::cuda::getCurrentCUDAStream().stream();
   const bool mxfp8 = is_mxfp8_object(grad_result);
   NVTE_CHECK(is_mxfp8_object(weight) == mxfp8 && is_mxfp8_object(grad_expert_out) == mxfp8 &&
-                 is_mxfp8_object(grad_gemm_out) == mxfp8 && (mxfp8 || !act_out.has_value()) &&
-                 (!act_out.has_value() || is_mxfp8_object(*act_out)) &&
+                 is_mxfp8_object(grad_gemm_out) == mxfp8 &&
+                 (!act_out.has_value() || is_mxfp8_object(*act_out) == mxfp8) &&
                  (!wgrad_input.has_value() || is_mxfp8_object(*wgrad_input) == mxfp8),
              "pass all of the operands as MXFP8 tensors, or all as torch tensors");
   auto handle_mem_te = makeTransformerEngineTensor(handle_mem);
@@ -1229,7 +1374,8 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
   const NVTECommWindow grad_result_win = symm_input ? make_input_window(grad_result) : kNoWindow;
   auto layer_cfg = make_layer_cfg(top_k, dispatch_output_per_expert_alignment,
                                   get_topk_idx_te_dtype(topk_idx_dtype));
-  const auto overlap_cfg = make_overlap_cfg(combine_chunk_hidden, glu_gate_then_up);
+  const auto overlap_cfg =
+      make_overlap_cfg(combine_chunk_hidden, glu_gate_then_up, swiglu_limit, activation);
   // FC2 weight is [experts, hidden, ffn]; size the wgrad region when a weight gradient is written.
   const NVTEShape weight_shape = weight_te.shape();
   NVTE_CHECK(weight_shape.ndim == 3, "weight must be [experts, out_features, in_features]");
@@ -1238,27 +1384,41 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
                                  grad_expert_out_te.shape().data[0], weight_grad.has_value(), mxfp8,
                                  layer_cfg, overlap_cfg, expert_token_offsets);
   auto workspace_te = makeTransformerEngineTensor(workspace_t);
+  SharedExpertTensors shared(
+      2,
+      {{"shared_grad_out", shared_grad_out, &NVTEEpSharedExpert::grad_output},
+       {"shared_weight", shared_weight, &NVTEEpSharedExpert::weight},
+       {"shared_gate_up", shared_gate_up, &NVTEEpSharedExpert::gate_up},
+       {"shared_act", shared_act, &NVTEEpSharedExpert::act},
+       {"shared_grad_gate_up", shared_grad_gate_up, &NVTEEpSharedExpert::grad_gate_up},
+       {"shared_weight_grad", shared_weight_grad, &NVTEEpSharedExpert::weight_grad}},
+      shared_use_pdl, shared_max_active_clusters, swiglu_limit);
+
   py::gil_scoped_release release;
-  nvte_ep_combine_gemm_bwd(
+  nvte_ep_combine_gemm_bwd_with_shared(
       handle_mem_te.data(), grad_result_te.data(), grad_result_win, gemm_out_te.data(),
       recv_topk_weights_te.data(), expert_token_offsets_te.data(), weight_te.data(), wgrad.input(),
       grad_expert_out_te.data(), grad_gemm_out_te.data(), grad_recv_topk_weights_te.data(),
       act_out.has_value() ? act_out_te.data() : nullptr, wgrad.output(), accumulate_weight_grad,
-      workspace_te.data(), NVTE_EP_ACTIVATION_SWIGLU, &layer_cfg, &overlap_cfg, stream);
+      workspace_te.data(), static_cast<NVTEEpActivation>(overlap_cfg.activation), &layer_cfg,
+      &overlap_cfg, shared.data(), stream);
 }
 
 // MXFP8: the weight is columnwise with GEMM-swizzled scales, grad_gemm_out has swizzled scales and
 // is columnwise as well when the weight gradient is computed. wgrad_input is the columnwise input
 // of the weight gradient; when it also holds the rowwise data (compact scales), the call writes the
 // columnwise data from there.
-void ep_dispatch_gemm_bwd(at::Tensor handle_mem, py::object grad_gemm_out,
-                          at::Tensor grad_recv_topk_weights, at::Tensor expert_token_offsets,
-                          py::object weight, at::Tensor grad_recv_tokens, at::Tensor grad_tokens,
-                          at::Tensor grad_topk_weights, int64_t top_k,
-                          int64_t dispatch_output_per_expert_alignment,
-                          at::ScalarType topk_idx_dtype, std::optional<py::object> wgrad_input,
-                          std::optional<at::Tensor> weight_grad, bool accumulate_weight_grad,
-                          int64_t combine_chunk_hidden) {
+void ep_dispatch_gemm_bwd(
+    at::Tensor handle_mem, py::object grad_gemm_out, at::Tensor grad_recv_topk_weights,
+    at::Tensor expert_token_offsets, py::object weight, at::Tensor grad_recv_tokens,
+    at::Tensor grad_tokens, at::Tensor grad_topk_weights, int64_t top_k,
+    int64_t dispatch_output_per_expert_alignment, at::ScalarType topk_idx_dtype,
+    std::optional<py::object> wgrad_input, std::optional<at::Tensor> weight_grad,
+    bool accumulate_weight_grad, int64_t combine_chunk_hidden, std::optional<at::Tensor> shared_x,
+    std::optional<at::Tensor> shared_weight, std::optional<at::Tensor> shared_grad_gate_up,
+    std::optional<at::Tensor> shared_grad_x_gate, std::optional<at::Tensor> shared_grad_x_up,
+    std::optional<at::Tensor> shared_weight_grad, bool shared_use_pdl,
+    int64_t shared_max_active_clusters, int64_t combine_bwd_reduce_sms) {
   init_extension();
   check_cuda_operands({{"handle_mem", operand(handle_mem)},
                        {"grad_recv_topk_weights", operand(grad_recv_topk_weights)},
@@ -1294,7 +1454,11 @@ void ep_dispatch_gemm_bwd(at::Tensor handle_mem, py::object grad_gemm_out,
   WeightGradTensors wgrad(wgrad_input, weight_grad);
   auto layer_cfg = make_layer_cfg(top_k, dispatch_output_per_expert_alignment,
                                   get_topk_idx_te_dtype(topk_idx_dtype));
-  const auto overlap_cfg = make_overlap_cfg(combine_chunk_hidden);
+  auto overlap_cfg = make_overlap_cfg(combine_chunk_hidden);
+  NVTE_CHECK(
+      combine_bwd_reduce_sms >= 0 && combine_bwd_reduce_sms <= std::numeric_limits<int>::max(),
+      "backward combine SM budget must be a nonnegative int32 value");
+  overlap_cfg.combine_bwd_reduce_sms = static_cast<int>(combine_bwd_reduce_sms);
   // FC1 weight is [experts, 2 * ffn, hidden]; size the wgrad region when a weight gradient is
   // written.
   const NVTEShape weight_shape = weight_te.shape();
@@ -1304,12 +1468,22 @@ void ep_dispatch_gemm_bwd(at::Tensor handle_mem, py::object grad_gemm_out,
       grad_gemm_out_te.shape().data[0], weight_grad.has_value(), mxfp8, layer_cfg, overlap_cfg,
       expert_token_offsets);
   auto workspace_te = makeTransformerEngineTensor(workspace_t);
+  SharedExpertTensors shared(
+      3,
+      {{"shared_x", shared_x, &NVTEEpSharedExpert::input},
+       {"shared_weight", shared_weight, &NVTEEpSharedExpert::weight},
+       {"shared_grad_gate_up", shared_grad_gate_up, &NVTEEpSharedExpert::grad_gate_up},
+       {"shared_grad_x_gate", shared_grad_x_gate, &NVTEEpSharedExpert::grad_x_gate},
+       {"shared_grad_x_up", shared_grad_x_up, &NVTEEpSharedExpert::grad_x_up},
+       {"shared_weight_grad", shared_weight_grad, &NVTEEpSharedExpert::weight_grad}},
+      shared_use_pdl, shared_max_active_clusters, 0.0f);
+
   py::gil_scoped_release release;
-  nvte_ep_dispatch_gemm_bwd(
+  nvte_ep_dispatch_gemm_bwd_with_shared(
       handle_mem_te.data(), grad_gemm_out_te.data(), grad_recv_topk_weights_te.data(),
       expert_token_offsets_te.data(), weight_te.data(), wgrad.input(), grad_recv_tokens_te.data(),
       grad_tokens_te.data(), grad_topk_weights_te.data(), wgrad.output(), accumulate_weight_grad,
-      workspace_te.data(), &layer_cfg, &overlap_cfg, stream);
+      workspace_te.data(), &layer_cfg, &overlap_cfg, shared.data(), stream);
 }
 
 void register_ep_bindings(pybind11::module_& m) {
@@ -1326,6 +1500,9 @@ void register_ep_bindings(pybind11::module_& m) {
         py::arg("preprocess_num_sms") = 0, py::arg("overlap") = false);
   m.def("ep_finalize", &ep_finalize, "Tear down the EP backend. Idempotent.",
         py::call_guard<py::gil_scoped_release>());
+  m.def(
+      "ep_supports_shared_combine", [] { return nvte_ep_supports_shared_combine() != 0; },
+      "Whether NCCL EP supports shared work between push and reduce.");
   m.def("ep_get_zero_copy", &ep_get_zero_copy, "Return the current EP zero-copy toggle state.");
   m.def("ep_zero_copy_supported", &ep_zero_copy_supported,
         "Return True when the extension was built with NCCL symm-mem (zero-copy) support.");
@@ -1366,12 +1543,24 @@ void register_ep_bindings(pybind11::module_& m) {
         py::arg("recv_quantizer") = py::none(), py::arg("act_quantizer") = py::none(),
         py::arg("symm_input") = false, py::arg("glu_gate_then_up") = false,
         py::arg("transport_quantizer") = py::none(), py::arg("transport_out") = py::none(),
-        py::arg("counts_ready") = py::none(), py::arg("combine_chunk_hidden") = 0);
+        py::arg("counts_ready") = py::none(), py::arg("combine_chunk_hidden") = 0,
+        py::arg("swiglu_limit") = 0.0f, py::arg("activation") = "swiglu",
+        py::arg("probability_in_fc2") = false, py::arg("shared_x") = std::nullopt,
+        py::arg("shared_weight") = std::nullopt, py::arg("shared_gate_up") = std::nullopt,
+        py::arg("shared_act") = std::nullopt, py::arg("shared_use_pdl") = true,
+        py::arg("shared_max_active_clusters") = 8, py::arg("shared_atomic_counter_claim") = false);
   m.def("ep_combine_gemm_fwd", &ep_combine_gemm_fwd, "EP second GEMM overlapped with the combine",
         py::arg("handle_mem"), py::arg("gemm_in"), py::arg("expert_token_offsets"),
         py::arg("weight"), py::arg("expert_out"), py::arg("result"), py::arg("top_k"),
         py::arg("dispatch_output_per_expert_alignment"), py::arg("topk_idx_dtype"),
-        py::arg("recv_topk_weights") = std::nullopt, py::arg("combine_chunk_hidden") = 0);
+        py::arg("recv_topk_weights") = std::nullopt, py::arg("combine_chunk_hidden") = 0,
+        py::arg("shared_act") = std::nullopt, py::arg("shared_weight") = std::nullopt,
+        py::arg("shared_out") = std::nullopt, py::arg("shared_use_pdl") = true,
+        py::arg("shared_max_active_clusters") = 8, py::arg("combine_reduce_sms") = 0,
+        py::arg("shared_fc1_x") = std::nullopt, py::arg("shared_fc1_weight") = std::nullopt,
+        py::arg("shared_fc1_gate_up") = std::nullopt, py::arg("shared_fc1_use_pdl") = true,
+        py::arg("shared_fc1_max_active_clusters") = 8, py::arg("shared_fc1_swiglu_limit") = 0.0f,
+        py::arg("shared_fc1_atomic_counter_claim") = false);
   m.def("ep_combine_gemm_bwd", &ep_combine_gemm_bwd,
         "Backward of the second GEMM and the combine, with the activation backward",
         py::arg("handle_mem"), py::arg("grad_result"), py::arg("gemm_out"),
@@ -1382,7 +1571,12 @@ void register_ep_bindings(pybind11::module_& m) {
         py::arg("wgrad_input") = std::nullopt, py::arg("weight_grad") = std::nullopt,
         py::arg("accumulate_weight_grad") = false, py::arg("symm_input") = false,
         py::arg("glu_gate_then_up") = false, py::arg("transport_quantizer") = py::none(),
-        py::arg("transport_out") = py::none(), py::arg("combine_chunk_hidden") = 0);
+        py::arg("transport_out") = py::none(), py::arg("combine_chunk_hidden") = 0,
+        py::arg("swiglu_limit") = 0.0f, py::arg("activation") = "swiglu",
+        py::arg("shared_grad_out") = std::nullopt, py::arg("shared_weight") = std::nullopt,
+        py::arg("shared_gate_up") = std::nullopt, py::arg("shared_act") = std::nullopt,
+        py::arg("shared_grad_gate_up") = std::nullopt, py::arg("shared_weight_grad") = std::nullopt,
+        py::arg("shared_use_pdl") = true, py::arg("shared_max_active_clusters") = 8);
   m.def("ep_dispatch_gemm_bwd", &ep_dispatch_gemm_bwd,
         "Backward of the first GEMM and the dispatch", py::arg("handle_mem"),
         py::arg("grad_gemm_out"), py::arg("grad_recv_topk_weights"),
@@ -1390,7 +1584,12 @@ void register_ep_bindings(pybind11::module_& m) {
         py::arg("grad_tokens"), py::arg("grad_topk_weights"), py::arg("top_k"),
         py::arg("dispatch_output_per_expert_alignment"), py::arg("topk_idx_dtype"),
         py::arg("wgrad_input") = std::nullopt, py::arg("weight_grad") = std::nullopt,
-        py::arg("accumulate_weight_grad") = false, py::arg("combine_chunk_hidden") = 0);
+        py::arg("accumulate_weight_grad") = false, py::arg("combine_chunk_hidden") = 0,
+        py::arg("shared_x") = std::nullopt, py::arg("shared_weight") = std::nullopt,
+        py::arg("shared_grad_gate_up") = std::nullopt, py::arg("shared_grad_x_gate") = std::nullopt,
+        py::arg("shared_grad_x_up") = std::nullopt, py::arg("shared_weight_grad") = std::nullopt,
+        py::arg("shared_use_pdl") = true, py::arg("shared_max_active_clusters") = 8,
+        py::arg("combine_bwd_reduce_sms") = 0);
   m.def("ep_dispatch_bwd", &ep_dispatch_bwd, "EP dispatch backward", py::arg("handle_mem"),
         py::arg("grad"), py::arg("g_recv_topk_weights"), py::arg("grad_tokens"),
         py::arg("grad_topk_weights"), py::arg("top_k"),

@@ -72,12 +72,12 @@ _DTYPE_BY_NAME = {
 }
 MAX_TOKEN_DTYPE = _DTYPE_BY_NAME[os.environ.get("NVTE_EP_MAX_TOKEN_DTYPE", "bfloat16")]
 
-NUM_LOCAL_EXPERTS = 2
+NUM_LOCAL_EXPERTS = int(os.environ.get("NVTE_EP_TEST_LOCAL_EXPERTS", "2"))
 # MXFP8 dispatch needs HIDDEN_DIM % 512 == 0 and TOKENS_PER_RANK % 32 == 0. Defaults
 # satisfy both so the MXFP8 tests run by default; override via NVTE_EP_HIDDEN_DIM /
 # NVTE_EP_TOKENS_PER_RANK.
 HIDDEN_DIM = int(os.environ.get("NVTE_EP_HIDDEN_DIM", "512"))
-TOP_K = 2
+TOP_K = int(os.environ.get("NVTE_EP_TEST_TOP_K", "2"))
 TOKENS_PER_RANK = int(os.environ.get("NVTE_EP_TOKENS_PER_RANK", "32"))
 OVERLAP_COMM_SMS = 16  # SMs the dispatch keeps; the overlapped GEMM runs on the rest
 # SMs of the forward dispatch, forward combine, backward dispatch and backward combine
@@ -1883,6 +1883,123 @@ class TestMoeEpSequential(_EpTestCase):
         for recipe in _overlap_recipes():
             self._check_moe_overlap_op(recipe)
 
+    @_mxfp8_align_test
+    @_overlap_test
+    def test_moe_overlap_routed_activations(self):
+        """Compare two in-flight calls with an independent reference in token and slot order."""
+        if OVERFLOW or TOKENS_PER_RANK % 32:
+            self.skipTest("reference needs untruncated 32-token groups")
+        for recipe in _overlap_recipes():
+            if recipe is not None and torch.cuda.get_device_capability() == (10, 7):
+                continue
+            for situ in (False, True):
+                if (TOP_K == 6 and situ) or (TOP_K == 16 and not situ):
+                    continue
+                with self.subTest(situ=situ, recipe=recipe):
+                    self._check_routed_activation(recipe, situ)
+
+    def _check_routed_activation(self, recipe, situ):
+        cfg = self._overlap_config(recipe)
+        ffn = {6: 2304, 16: 3072}.get(TOP_K, HIDDEN_DIM)
+        # An EpBuffer owns mutable routing state until its matching backward finishes.
+        pending = []
+        for seed in (17, 42):
+            ops = self._moe_ops(
+                cfg, self._make_buffer_from_config(cfg), ffn=ffn, glu_interleave_size=None
+            )
+            if situ:
+                act = te_ops.ScaledSiTUGLU(beta1=4.0, beta2=25.0, glu_interleave_size=None)
+            else:
+                act = te_ops.ScaledClampedQGeGLU(
+                    alpha=1.0, limit=10.0, glu_linear_offset=0.0, glu_interleave_size=None
+                )
+            act.set_extra_input_channel(0, "routing_weights")
+            model = te_ops.Sequential(*ops[:2], act, *ops[3:])
+            device, rank = self.cfg.device, self.cfg.rank
+            w1, w2 = ops[1].weight, ops[3].weight
+            with torch.no_grad():
+                gen = torch.Generator(device=device).manual_seed(23 + rank)
+                for op in (ops[1], ops[3]):
+                    op.weight.rowwise_data.normal_(std=op.in_features**-0.5, generator=gen)
+            a, b = (self._reference_weights(op).transpose(1, 2) for op in (ops[1], ops[3]))
+            gen = torch.Generator(device=device).manual_seed(seed + rank)
+            shape = TOKENS_PER_RANK, HIDDEN_DIM
+            x = torch.randn(shape, device=device, generator=gen).bfloat16().requires_grad_()
+            dy = torch.randn(shape, device=device, generator=gen).bfloat16()
+            # Complete 32-token blocks preserve columnwise scales under rank permutations.
+            # Route to a subset of experts, leaving empty and unevenly loaded experts.
+            blocks = torch.arange(TOKENS_PER_RANK, device=device)[:, None] // 32
+            slots = torch.arange(TOP_K, device=device)
+            ids = (blocks + rank + seed + slots) % self.cfg.num_experts
+            p = torch.rand(ids.shape, device=device, generator=gen)
+            p[::4, 0] = 0
+            p[1::4, 0] = 0.375
+            p.requires_grad_()
+            with te.autocast(enabled=recipe is not None, recipe=recipe):
+                y = model(x, ids, p, ids)
+            self._assert_fusion(model, True)
+            pending.append((model, x, ids, p, dy, y, w1, w2, a, b))
+        for model, x, ids, p, dy, y, w1, w2, a, b in reversed(pending):
+            model.zero_grad(set_to_none=True)
+            y.backward(dy)
+            expected = self._routed_reference(x, ids, p, dy, a, b, situ, recipe is not None)
+            actual = (y, x.grad, p.grad, w1.grad, w2.grad)
+            for name, got, ref in zip(("y", "dx", "dp", "dw1", "dw2"), actual, expected):
+                with self.subTest(tensor=name):
+                    _assert_close_in_norm(
+                        got.detach(), ref.to(got.dtype), rtol=1 / 32 if recipe else 0.02
+                    )
+
+    def _routed_reference(self, x, ids, p, dy, w1, w2, situ, mx):
+        """Use explicit GEMMs and quantization, with no EP calls or grouped kernels."""
+
+        def gather(t):
+            parts = [torch.empty_like(t) for _ in range(self.cfg.ep_size)]
+            dist.all_gather(parts, t.detach(), group=self.ep_group)
+            return torch.cat(parts)
+
+        def operand(t, axis=1):
+            if mx:
+                return quantize_blockwise(t, MoeFormat.MXFP8, axis=axis).dequantize()
+            return t.bfloat16().float()
+
+        def activation(t):
+            gate, up = t.chunk(2, dim=1)
+            if situ:
+                return 4 * (gate / 4).tanh() * gate.sigmoid() * 25 * (up / 25).tanh()
+            return torch.nn.functional.silu(gate.clamp(max=10)) * up.clamp(-10, 10)
+
+        x, ids, p, dy = map(gather, (x, ids, p, dy))
+        y, dx, dp = torch.zeros_like(x).float(), torch.zeros_like(x).float(), torch.zeros_like(p)
+        dw1, dw2 = torch.zeros_like(w1), torch.zeros_like(w2)
+        for i, (a, b) in enumerate(zip(w1.detach(), w2.detach())):
+            tokens, slots = torch.where(ids == self.cfg.rank * NUM_LOCAL_EXPERTS + i)
+            if not tokens.numel():
+                continue
+            xi, grad = operand(x[tokens]), operand(dy[tokens])
+            prob = p[tokens, slots, None]
+            z = xi @ operand(a).T
+            v = activation(z)
+            if mx or situ:
+                result = (operand(v) @ operand(b).T) * prob
+            else:
+                result = operand(v * prob) @ operand(b).T
+            y.index_add_(0, tokens, result.bfloat16().float())
+            saved = z.bfloat16().float().requires_grad_()
+            recomputed = activation(saved)
+            da = grad @ operand(b, 0)
+            dp[tokens, slots] = (recomputed.detach() * da).sum(1)
+            (dz,) = torch.autograd.grad(recomputed, saved, da * prob)
+            h = (recomputed.detach() if mx or situ else v) * prob
+            dw2[i] = operand(grad, 0).T @ operand(h, 0)
+            dw1[i] = operand(dz, 0).T @ operand(xi, 0)
+            dx.index_add_(0, tokens, (operand(dz) @ operand(a, 0)).bfloat16().float())
+        local = []
+        for t in (y, dx, dp):
+            dist.all_reduce(t, group=self.ep_group)
+            local.append(t.chunk(self.cfg.ep_size)[self.cfg.rank])
+        return (*local, dw1, dw2)
+
     @_eager_test_include
     @_overflow_test_include
     @_mxfp8_align_test
@@ -1928,6 +2045,179 @@ class TestMoeEpSequential(_EpTestCase):
                 self._check_moe_overlap_op(recipe, bitwise=True)
         finally:
             torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+
+    @_eager_test_include
+    @_mxfp8_align_test
+    @_overlap_test
+    def test_moe_overlap_shared(self):
+        """The four shared kwargs preserve routed results and match a native local BF16 MLP."""
+        # Exercise multiple routed combine chunks at H=512.
+        config = self._make_config(alignment=OVERLAP_ALIGNMENT, combine_chunk_hidden=256)
+        ops = self._moe_ops(config, self._make_buffer_from_config(config))
+        model = te_ops.Sequential(*ops)
+        tokens, ids, probabilities, dy = self._moe_calls(1)[0]
+        rows, hidden = tokens.shape
+        ffn = 256
+        gen = torch.Generator(device=tokens.device).manual_seed(722 + self.cfg.rank)
+        w1 = (
+            torch.randn(1, 2 * ffn, hidden, device=tokens.device, generator=gen) / hidden**0.5
+        ).bfloat16()
+        w2 = (
+            torch.randn(1, hidden, ffn, device=tokens.device, generator=gen) / ffn**0.5
+        ).bfloat16()
+        names = (
+            "ep_dispatch_gemm_fwd",
+            "ep_combine_gemm_fwd",
+            "ep_combine_gemm_bwd",
+            "ep_dispatch_gemm_bwd",
+        )
+        original = {name: getattr(tex, name) for name in names}
+
+        def run(shared=None):
+            for p in model.parameters():
+                p.grad = None
+            with self._moe_fusion(True):
+                if shared is None:
+                    result = self._moe_call(model, tokens, ids, probabilities, dy)
+                else:
+                    with mock.patch.multiple(tex, **shared):
+                        result = self._moe_call(model, tokens, ids, probabilities, dy)
+            torch.cuda.synchronize()
+            self._assert_fusion(model, True)
+            return (*result, *self._param_grads(model))
+
+        routed_reference = run()
+        serial_shared = None
+        # Alternate policies on one group: the deferred forward writes the same saved
+        # gate/up and activation used by the unchanged backward, then return to default.
+        policies = (
+            ("default_serial", False, 0, False, False),
+            ("default_pdl", True, 4, False, False),
+            ("deferred_pdl", True, 4, True, False),
+            ("deferred_atomic", True, 0, True, True),
+            ("default_pdl_replay", True, 0, False, False),
+        )
+        for policy, pdl, reduce_sms, deferred, atomic_fc1 in policies:
+            gate_up = torch.empty(rows, 2 * ffn, dtype=torch.bfloat16, device=tokens.device)
+            act = torch.empty(rows, ffn, dtype=torch.bfloat16, device=tokens.device)
+            out, dx_gate, dx_up = (torch.empty_like(tokens) for _ in range(3))
+            dgate_up, dw1, dw2 = (
+                torch.empty_like(gate_up),
+                torch.empty_like(w1),
+                torch.empty_like(w2),
+            )
+            extra = (
+                dict(shared_x=tokens, shared_weight=w1, shared_gate_up=gate_up, shared_act=act),
+                dict(shared_act=act, shared_weight=w2, shared_out=out),
+                dict(
+                    shared_grad_out=dy,
+                    shared_weight=w2,
+                    shared_gate_up=gate_up,
+                    shared_act=act,
+                    shared_grad_gate_up=dgate_up,
+                    shared_weight_grad=dw2,
+                ),
+                dict(
+                    shared_x=tokens,
+                    shared_weight=w1,
+                    shared_grad_gate_up=dgate_up,
+                    shared_grad_x_gate=dx_gate,
+                    shared_grad_x_up=dx_up,
+                    shared_weight_grad=dw1,
+                ),
+            )
+            calls = [0] * 4
+            shared_calls = [0] * 4
+
+            def wrap(stage):
+                def invoke(*args, **kwargs):
+                    calls[stage] += 1
+                    if deferred and stage == 0:
+                        # S0 is routed-only: no shared operands or shared scheduling kwargs.
+                        return original[names[stage]](*args, **kwargs)
+                    shared_calls[stage] += 1
+                    options = dict(extra[stage], shared_use_pdl=pdl, shared_max_active_clusters=8)
+                    if policy == "default_serial" and stage in (1, 3):
+
+                        def reject(message, **overrides):
+                            with self.assertRaisesRegex(RuntimeError, message):
+                                original[names[stage]](*args, **kwargs, **{**options, **overrides})
+
+                        if stage == 1:
+                            reject("non-overlapping", shared_out=args[5])
+                            storage = tokens.new_empty(tokens.numel() + 1)
+                            reject("16-byte aligned", shared_out=storage[1:].view_as(tokens))
+                        else:
+                            reject("non-overlapping", shared_grad_x_up=dx_gate)
+                    if stage == 1:
+                        kwargs["combine_reduce_sms"] = reduce_sms
+                        if deferred:
+                            options.update(
+                                shared_fc1_x=tokens,
+                                shared_fc1_weight=w1,
+                                shared_fc1_gate_up=gate_up,
+                                shared_fc1_use_pdl=True,
+                                shared_fc1_atomic_counter_claim=atomic_fc1,
+                                shared_fc1_max_active_clusters=8,
+                                shared_fc1_swiglu_limit=0.0,
+                                # FC2 consumes FC1's activation only after its complete grid.
+                                shared_use_pdl=False,
+                                shared_max_active_clusters=(
+                                    torch.cuda.get_device_properties(
+                                        tokens.device
+                                    ).multi_processor_count
+                                    // 2
+                                ),
+                            )
+                    if stage == 3:
+                        kwargs["combine_bwd_reduce_sms"] = reduce_sms
+                    if stage == 1 and deferred:
+                        partial = dict(options)
+                        partial.pop("shared_fc1_weight")
+                        with self.assertRaisesRegex(RuntimeError, "complete FC1 and FC2 operands"):
+                            original[names[stage]](*args, **kwargs, **partial)
+                        unsafe_consumer = dict(options, shared_use_pdl=True)
+                        with self.assertRaisesRegex(RuntimeError, "shared_use_pdl=False"):
+                            original[names[stage]](*args, **kwargs, **unsafe_consumer)
+                        serial_fc1 = dict(options, shared_fc1_use_pdl=False)
+                        with self.assertRaisesRegex(RuntimeError, "shared_fc1_use_pdl=True"):
+                            original[names[stage]](*args, **kwargs, **serial_fc1)
+                    return original[names[stage]](*args, **kwargs, **options)
+
+                return invoke
+
+            routed = run({name: wrap(stage) for stage, name in enumerate(names)})
+            self.assertEqual(calls, [1, 1, 1, 1], policy)
+            self.assertEqual(shared_calls, [0 if deferred else 1, 1, 1, 1], policy)
+            self._assert_moe_close(routed, routed_reference, in_norm=True, rtol=1e-5)
+            outputs = (gate_up, act, out, dgate_up, dx_gate, dx_up, dw1, dw2)
+            if serial_shared is None:
+                serial_shared = [v.clone() for v in outputs]
+            else:
+                for got, ref in zip(outputs, serial_shared):
+                    self.assertTrue(
+                        torch.equal(got.view(torch.uint8), ref.view(torch.uint8)), policy
+                    )
+
+        x_ref = tokens.detach().clone().requires_grad_()
+        gate_weight = w1[0, :ffn].detach().clone().requires_grad_()
+        up_weight = w1[0, ffn:].detach().clone().requires_grad_()
+        down_weight = w2[0].detach().clone().requires_grad_()
+        gate = torch.nn.functional.linear(x_ref.float(), gate_weight.float())
+        up = torch.nn.functional.linear(x_ref.float(), up_weight.float())
+        ref_act = (torch.nn.functional.silu(gate.float()) * up.float()).bfloat16()
+        ref_out = torch.nn.functional.linear(ref_act, down_weight)
+        ref_out.backward(dy)
+        shared_dx = (serial_shared[4] + serial_shared[5]).bfloat16()
+        reference = (ref_out, x_ref.grad, gate_weight.grad, up_weight.grad, down_weight.grad)
+        actual = (
+            serial_shared[2],
+            shared_dx,
+            serial_shared[6][0, :ffn],
+            serial_shared[6][0, ffn:],
+            serial_shared[7][0],
+        )
+        self._assert_moe_close(actual, reference, in_norm=True, rtol=0.015)
 
     def _check_moe_overlap_op(
         self, recipe, quantized_weights=False, main_grad=None, overwrite=False, input_grad=True,

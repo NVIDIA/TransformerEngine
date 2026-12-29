@@ -256,6 +256,27 @@ void initialize() { (void)library_handle(); }
 
 void* get_symbol(const char* symbol) { return load_symbol(library_handle(), symbol); }
 
+unsigned int combine_config_size() {
+  static const unsigned int size = [] {
+    dlerror();
+    auto fn = reinterpret_cast<decltype(&ncclEpGetCombineConfigSize)>(
+        dlsym(library_handle(), "ncclEpGetCombineConfigSize"));
+    const char* error = dlerror();
+    if (error != nullptr || fn == nullptr) return 0u;
+    unsigned int value = 0;
+    NVTE_CHECK_NCCL(fn(&value));
+    return value;
+  }();
+  return size;
+}
+
+bool supports_shared_combine() {
+  if (combine_config_size() < NCCL_EP_COMBINE_CONFIG_V3_SIZE) return false;
+  dlerror();
+  void* fn = dlsym(library_handle(), "ncclEpValidateCombineConfig");
+  return dlerror() == nullptr && fn != nullptr;
+}
+
 int runtime_version() {
   (void)library_handle();
   return runtime_version_storage();
@@ -316,6 +337,12 @@ ncclResult_t dispatch(ncclEpHandle_t handle, const ncclEpDispatchInputs_t* input
                       const ncclEpDispatchConfig_t* config, cudaStream_t stream) {
   return call_symbol<&ncclEpDispatch>("ncclEpDispatch", handle, inputs, outputs, layout_info,
                                       config, stream);
+}
+
+ncclResult_t validate_combine_config(ncclEpHandle_t handle, const ncclEpCombineInputs_t* inputs,
+                                     const ncclEpCombineConfig_t* config) {
+  return call_symbol<&ncclEpValidateCombineConfig>("ncclEpValidateCombineConfig", handle, inputs,
+                                                   config);
 }
 
 ncclResult_t combine(ncclEpHandle_t handle, const ncclEpCombineInputs_t* inputs,

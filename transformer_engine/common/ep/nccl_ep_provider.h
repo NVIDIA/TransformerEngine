@@ -22,6 +22,9 @@ void* get_symbol(const char* symbol);
 
 /*! \brief NCCL_EP_VERSION_CODE of the loaded runtime library (loads it if needed). */
 int runtime_version();
+// Zero when the runtime does not advertise the per-call combine configuration capability.
+unsigned int combine_config_size();
+bool supports_shared_combine();
 
 ncclResult_t create_group(ncclEpGroup_t* ep_group, ncclComm_t comm,
                           const ncclEpGroupConfig_t* config);
@@ -40,6 +43,8 @@ ncclResult_t update_handle(ncclEpHandle_t handle, const ncclEpTensor_t* topk_idx
 ncclResult_t dispatch(ncclEpHandle_t handle, const ncclEpDispatchInputs_t* inputs,
                       const ncclEpDispatchOutputs_t* outputs, const ncclEpLayoutInfo_t* layout_info,
                       const ncclEpDispatchConfig_t* config, cudaStream_t stream);
+ncclResult_t validate_combine_config(ncclEpHandle_t handle, const ncclEpCombineInputs_t* inputs,
+                                     const ncclEpCombineConfig_t* config);
 ncclResult_t combine(ncclEpHandle_t handle, const ncclEpCombineInputs_t* inputs,
                      const ncclEpCombineOutputs_t* outputs, const ncclEpCombineConfig_t* config,
                      cudaStream_t stream);
