@@ -2,10 +2,13 @@
 #
 # See LICENSE for license information.
 
-from transformer_engine.pytorch import MultiheadAttention
+import warnings
 
 import pytest
 import torch
+
+from transformer_engine.pytorch import MultiheadAttention, TransformerLayer
+from transformer_engine.pytorch.attention.rope import RotaryPositionEmbedding
 
 
 @pytest.mark.parametrize("qk_norm_type", [None, "L2Normalization", "RMSNorm", "LayerNorm"])
@@ -274,31 +277,59 @@ def test_qk_norm_transformer_layer_output_difference(qk_norm_type) -> None:
 
 @pytest.mark.parametrize("qk_norm_type", ["L2Normalization", "RMSNorm", "LayerNorm"])
 def test_qk_norm_before_after_rope(qk_norm_type) -> None:
-    """Test that QK normalization before and after RoPE works without errors."""
+    """Test QK normalization before/after RoPE defaults, warnings, and forward pass."""
     hidden_size = 256
     num_attention_heads = 8
     seq_len = 64
     batch_size = 2
 
-    # Create model with QK norm after RoPE (default)
-    mha_after = MultiheadAttention(
-        hidden_size=hidden_size,
-        num_attention_heads=num_attention_heads,
-        qk_norm_type=qk_norm_type,
-        qk_norm_before_rope=False,
-        bias=False,
-        device="cuda",
-    ).cuda()
+    # Default should be qk_norm_before_rope=True with no QK-norm warning
+    with warnings.catch_warnings(record=True) as caught_default:
+        warnings.simplefilter("always", UserWarning)
+        mha_before = MultiheadAttention(
+            hidden_size=hidden_size,
+            num_attention_heads=num_attention_heads,
+            qk_norm_type=qk_norm_type,
+            bias=False,
+            device="cuda",
+        ).cuda()
+        layer_default = TransformerLayer(
+            hidden_size=hidden_size,
+            ffn_hidden_size=hidden_size * 4,
+            num_attention_heads=num_attention_heads,
+            qk_norm_type=qk_norm_type,
+            bias=False,
+            device="cuda",
+        ).cuda()
+    assert not [w for w in caught_default if "qk_norm" in str(w.message)]
+    assert mha_before.qk_norm_before_rope is True, "MultiheadAttention should default to True"
+    assert (
+        layer_default.self_attention.qk_norm_before_rope is True
+    ), "TransformerLayer should default to True"
 
-    # Create model with QK norm before RoPE
-    mha_before = MultiheadAttention(
-        hidden_size=hidden_size,
-        num_attention_heads=num_attention_heads,
-        qk_norm_type=qk_norm_type,
-        qk_norm_before_rope=True,
-        bias=False,
-        device="cuda",
-    ).cuda()
+    # Explicit qk_norm_before_rope=False warns for RMSNorm/LayerNorm, not L2Normalization
+    if qk_norm_type in ("RMSNorm", "LayerNorm"):
+        with pytest.warns(UserWarning, match="qk_norm_before_rope=True"):
+            mha_after = MultiheadAttention(
+                hidden_size=hidden_size,
+                num_attention_heads=num_attention_heads,
+                qk_norm_type=qk_norm_type,
+                qk_norm_before_rope=False,
+                bias=False,
+                device="cuda",
+            ).cuda()
+    else:
+        with warnings.catch_warnings(record=True) as caught_l2:
+            warnings.simplefilter("always", UserWarning)
+            mha_after = MultiheadAttention(
+                hidden_size=hidden_size,
+                num_attention_heads=num_attention_heads,
+                qk_norm_type=qk_norm_type,
+                qk_norm_before_rope=False,
+                bias=False,
+                device="cuda",
+            ).cuda()
+        assert not [w for w in caught_l2 if "qk_norm" in str(w.message)]
 
     hidden_states = torch.randn(
         seq_len, batch_size, hidden_size, device="cuda", dtype=torch.float32
@@ -329,8 +360,104 @@ def test_qk_norm_before_after_rope(qk_norm_type) -> None:
         assert not torch.isinf(output).any(), "Output contains Inf"
 
     assert output_after_rope.shape == output_before_rope.shape, "Outputs should have same shape"
-    assert mha_after.qk_norm_before_rope == False, "mha_after should have qk_norm_before_rope=False"
-    assert mha_before.qk_norm_before_rope == True, "mha_before should have qk_norm_before_rope=True"
+    assert mha_after.qk_norm_before_rope is False, "mha_after should have qk_norm_before_rope=False"
+    assert mha_before.qk_norm_before_rope is True, "mha_before should have qk_norm_before_rope=True"
+
+
+@pytest.mark.parametrize("qk_norm_type", ["L2Normalization", "RMSNorm", "LayerNorm"])
+@pytest.mark.parametrize("rotary_pos_interleaved", [False, True])
+def test_qk_norm_rope_shift_invariance(qk_norm_type, rotary_pos_interleaved) -> None:
+    """Verify pre-RoPE QK norm preserves RoPE relative-position shift invariance."""
+    hidden_size = 128
+    num_attention_heads = 4
+    head_dim = hidden_size // num_attention_heads
+    seq_len = 32
+    batch_size = 2
+    # TF32-aware tolerance: TE runs FP32 cuBLASLt GEMMs in TF32 (~1e-4 noise vs >=2e-2 leakage)
+    tol = dict(rtol=1e-3, atol=1e-3)
+
+    torch.manual_seed(42)
+    torch.cuda.manual_seed(42)
+
+    mha_before = (
+        MultiheadAttention(
+            hidden_size=hidden_size,
+            num_attention_heads=num_attention_heads,
+            attention_dropout=0.0,
+            attn_mask_type="no_mask",
+            rotary_pos_interleaved=rotary_pos_interleaved,
+            qk_norm_type=qk_norm_type,
+            bias=False,
+            device="cuda",
+            params_dtype=torch.float32,
+        )
+        .cuda()
+        .eval()
+    )
+    assert mha_before.qk_norm_before_rope is True
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        mha_after = (
+            MultiheadAttention(
+                hidden_size=hidden_size,
+                num_attention_heads=num_attention_heads,
+                attention_dropout=0.0,
+                attn_mask_type="no_mask",
+                rotary_pos_interleaved=rotary_pos_interleaved,
+                qk_norm_type=qk_norm_type,
+                qk_norm_before_rope=False,
+                bias=False,
+                device="cuda",
+                params_dtype=torch.float32,
+            )
+            .cuda()
+            .eval()
+        )
+    mha_after.load_state_dict(mha_before.state_dict())
+
+    hidden_states = torch.randn(
+        seq_len, batch_size, hidden_size, device="cuda", dtype=torch.float32
+    )
+    rope = RotaryPositionEmbedding(head_dim, interleaved=rotary_pos_interleaved)
+    emb_0 = rope(seq_len, offset=0)
+    emb_shift = rope(seq_len, offset=17)
+
+    # LayerNorm post-RoPE breaks shift invariance even at step-0 initialization (gamma=1, beta=0)
+    if qk_norm_type == "LayerNorm":
+        with torch.no_grad():
+            init_before_0 = mha_before(hidden_states, rotary_pos_emb=emb_0)
+            init_before_shift = mha_before(hidden_states, rotary_pos_emb=emb_shift)
+            init_after_0 = mha_after(hidden_states, rotary_pos_emb=emb_0)
+            init_after_shift = mha_after(hidden_states, rotary_pos_emb=emb_shift)
+        torch.testing.assert_close(init_before_0, init_before_shift, **tol)
+        assert not torch.allclose(init_after_0, init_after_shift, **tol)
+
+    # Assign non-uniform norm weights/biases (RMSNorm post-RoPE leakage appears once gamma trains)
+    with torch.no_grad():
+        for norm in (mha_before.q_norm, mha_before.k_norm):
+            if hasattr(norm, "weight"):
+                norm.weight.copy_(1.0 + 0.5 * torch.randn_like(norm.weight))
+            if hasattr(norm, "bias"):
+                norm.bias.copy_(0.5 * torch.randn_like(norm.bias))
+    mha_after.load_state_dict(mha_before.state_dict())
+
+    with torch.no_grad():
+        out_before_0 = mha_before(hidden_states, rotary_pos_emb=emb_0)
+        out_before_shift = mha_before(hidden_states, rotary_pos_emb=emb_shift)
+        out_after_0 = mha_after(hidden_states, rotary_pos_emb=emb_0)
+        out_after_shift = mha_after(hidden_states, rotary_pos_emb=emb_shift)
+
+    # Pre-RoPE (default) preserves shift invariance for all norm types
+    torch.testing.assert_close(out_before_0, out_before_shift, **tol)
+
+    if qk_norm_type == "L2Normalization":
+        # Parameter-free L2Normalization commutes identically with orthogonal RoPE
+        torch.testing.assert_close(out_after_0, out_after_shift, **tol)
+        torch.testing.assert_close(out_after_0, out_before_0, **tol)
+    else:
+        # Post-RoPE RMSNorm and LayerNorm leak absolute position under RoPE shift
+        assert not torch.allclose(out_after_0, out_after_shift, **tol)
 
 
 def test_different_qk_norm_types_produce_different_outputs() -> None:
