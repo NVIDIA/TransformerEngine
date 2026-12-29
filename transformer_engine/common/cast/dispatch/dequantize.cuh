@@ -22,6 +22,7 @@
 #include "../mxfp8/dequantize_mxfp8.cuh"
 #include "../mxfp8/dequantize_mxfp8_cutedsl.cuh"
 #include "../mxfp8/group_dequantize_mxfp8.cuh"
+#include "../mxfp8/group_dequantize_mxfp8_cutedsl.cuh"
 #include "../nvfp4/dequantize_nvfp4.cuh"
 
 namespace transformer_engine {
@@ -79,8 +80,12 @@ inline void group_dequantize_helper(const GroupedTensor &input, GroupedTensor *o
         const size_t bytes = common::grouped_tma_workspace_bytes(input);
         query_workspace_or_launch_kernel(
             convertNVTETensor(workspace), bytes,
-            bytes == 0 ? 1 : common::kGroupedTmaWorkspaceAlignment,
-            [&](Tensor *scratch) { mxfp8::group_dequantize(&input, output, stream, scratch); });
+            bytes == 0 ? 1 : common::kGroupedTmaWorkspaceAlignment, [&](Tensor *scratch) {
+              if (!cutedsl_backend::mxfp8_group_dequantize_cutedsl(input, output, stream,
+                                                                   scratch)) {
+                mxfp8::group_dequantize(&input, output, stream, scratch);
+              }
+            });
       } else {
         NVTE_ERROR("MXFP8 Grouped Dequantization is NOT supported by architectures < 10.0");
       }
