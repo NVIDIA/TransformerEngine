@@ -191,7 +191,8 @@ PYBIND11_MODULE(transformer_engine_jax, m) {
         pybind11::arg("deterministic") = true, pybind11::arg("num_topk") = 0,
         pybind11::arg("dispatch_fwd_num_sms") = 0, pybind11::arg("combine_fwd_num_sms") = 0,
         pybind11::arg("dispatch_bwd_num_sms") = 0, pybind11::arg("combine_bwd_num_sms") = 0,
-        pybind11::arg("shuffle_num_sms") = 0, pybind11::arg("preprocess_num_sms") = 0);
+        pybind11::arg("shuffle_num_sms") = 0, pybind11::arg("preprocess_num_sms") = 0,
+        pybind11::arg("shuffle_bwd_num_sms") = 0);
   m.def("release_ep_resources", &ReleaseEpResources);
   m.def("release_ep_resources_at_exit", &ReleaseEpResourcesAtExit);
   m.def("ep_handle_mem_size", &EpHandleMemSize, pybind11::arg("top_k"),

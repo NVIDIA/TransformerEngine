@@ -87,10 +87,13 @@ typedef struct {
   /*! SM budget of the backward combine NCCL EP kernels, which carry the dispatch's gradient:
    *  nvte_ep_dispatch_bwd(_v2). 0 (default) inherits combine_fwd_num_sms. */
   int combine_bwd_num_sms;
-  /*! SM budget of the local shuffle/permute kernels. 0 (default) leaves it to NCCL EP. */
+  /*! SM budget of the forward local shuffle/permute kernels. 0 (default) leaves it to NCCL EP. */
   int shuffle_num_sms;
   /*! SM budget of the dispatch/combine preprocess kernels. 0 (default) leaves it to NCCL EP. */
   int preprocess_num_sms;
+  /*! SM budget of the backward local shuffle/permute kernels. 0 (default) inherits
+   *  shuffle_num_sms. */
+  int shuffle_bwd_num_sms;
 } NVTEEpGroupConfig;
 
 /*! \brief Per-layer configuration consumed by nvte_ep_handle_mem_size,

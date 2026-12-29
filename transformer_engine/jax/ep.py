@@ -126,8 +126,9 @@ def _ep_flattened_replica_groups(mesh, ep_resource):
 class EpSmConfig:
     """SM budgets of the NCCL EP kernels of an EP group.
 
-    0 leaves a forward, shuffle or preprocess budget to NCCL EP; a backward budget inherits the
-    forward one. Mutually exclusive with ``max_num_sms`` of ``ep_bootstrap``.
+    0 leaves a forward, shuffle or preprocess budget to NCCL EP; a backward budget (dispatch,
+    combine or shuffle) inherits the forward one. Mutually exclusive with ``max_num_sms`` of
+    ``ep_bootstrap``.
     """
 
     dispatch_fwd_num_sms: int = 0
@@ -136,6 +137,7 @@ class EpSmConfig:
     combine_bwd_num_sms: int = 0
     shuffle_num_sms: int = 0
     preprocess_num_sms: int = 0
+    shuffle_bwd_num_sms: int = 0
 
 
 def ep_bootstrap(

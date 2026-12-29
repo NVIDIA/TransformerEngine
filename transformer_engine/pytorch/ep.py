@@ -177,8 +177,9 @@ def _atexit_finalize() -> None:
 class EpSmConfig:
     """SM budgets of the NCCL EP kernels of an EP group.
 
-    0 leaves a forward, shuffle or preprocess budget to NCCL EP; a backward budget inherits the
-    forward one. Mutually exclusive with ``max_num_sms`` of ``ep_bootstrap``.
+    0 leaves a forward, shuffle or preprocess budget to NCCL EP; a backward budget (dispatch,
+    combine or shuffle) inherits the forward one. Mutually exclusive with ``max_num_sms`` of
+    ``ep_bootstrap``.
 
     ``reserved_sms`` leaves that many SMs available to other streams during overlapped MoE
     operations. The default, 0, reserves none.
@@ -192,6 +193,7 @@ class EpSmConfig:
     preprocess_num_sms: int = 0
     # SMs the overlapped ops leave free for other streams; 0 (default) uses all.
     reserved_sms: int = 0
+    shuffle_bwd_num_sms: int = 0
 
 
 def ep_bootstrap(
