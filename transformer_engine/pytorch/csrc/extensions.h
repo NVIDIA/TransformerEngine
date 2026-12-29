@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "common.h"
+#include "extensions/recipe.h"
 
 class CommOverlapHelper;
 class CommOverlap;
@@ -502,14 +503,6 @@ at::Tensor scaled_aligned_causal_masked_softmax_backward(at::Tensor output_grads
 /***************************************************************************************************
  * FP8 recipe
  **************************************************************************************************/
-
-void compute_amax(const at::Tensor &tensor, at::Tensor &amax);
-
-void fused_amax_and_scale_update_after_reduction(const at::Tensor &amax_reduction_buffer,
-                                                 std::vector<at::Tensor> amax_histories,
-                                                 std::vector<at::Tensor> scales,
-                                                 const std::string &amax_compute_algo,
-                                                 DType fp8_dtype, float margin);
 
 // Note that the start_offset is the logical offset along the tensor dimension.
 // The offset in bytes is start_offset * sizeof(tensor.dtype)

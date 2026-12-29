@@ -58,6 +58,13 @@ fp8_block_scaling_available, reason_for_no_fp8_block_scaling = te.is_fp8_block_s
 fp4_available, reason_for_no_fp4 = te.is_nvfp4_available(return_reason=True)
 
 
+def test_compute_amax():
+    tensor = torch.tensor([1, 100, -7, 100], dtype=torch.bfloat16, device="cuda")
+    amax = torch.zeros(1, dtype=torch.float32, device="cuda")
+    tex.compute_amax(tensor[::2], amax)
+    assert amax.item() == 7.0
+
+
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
 def test_autocast_reuse_after_failed_entry(monkeypatch):
     monkeypatch.setattr(FP8GlobalStateManager, "quantization_state", quantization.FP8GlobalState())

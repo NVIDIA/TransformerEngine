@@ -4,34 +4,32 @@
  * See LICENSE for license information.
  ************************************************************************/
 
-#include <ATen/ATen.h>
-#include <ATen/cuda/CUDAContext.h>
+#include "recipe.h"
 
-#include <string>
+#include <transformer_engine/recipe.h>
 
-#include "../extensions.h"
-#include "transformer_engine/transformer_engine.h"
+#include "../torch_tensor.h"
 
 namespace transformer_engine::pytorch {
 
-void compute_amax(const at::Tensor& tensor, at::Tensor& amax) {
-  auto input_tensor = tensor.contiguous();
+void compute_amax(const torch_stable::Tensor& tensor, torch_stable::Tensor& amax) {
+  auto input_tensor = torch_stable::contiguous(tensor);
   const TensorWrapper& te_input = makeTransformerEngineTensor(input_tensor);
 
-  TORCH_CHECK(amax.scalar_type() == at::kFloat, "amax must be a float tensor");
-  TORCH_CHECK(amax.numel() == 1, "amax must have exactly one element");
-  auto* amax_ptr = amax.data_ptr<float>();
+  NVTE_CHECK(amax.scalar_type() == torch_stable::ScalarType::Float, "amax must be a float tensor");
+  NVTE_CHECK(amax.numel() == 1, "amax must have exactly one element");
+  auto* amax_ptr = static_cast<float*>(amax.data_ptr());
   TensorWrapper fake_te_output(
       /*dptr=*/nullptr, te_input.shape(),
       DType::kFloat32,  // It doesn't matter because we only compute amax.
       amax_ptr);
 
-  nvte_compute_amax(te_input.data(), fake_te_output.data(), at::cuda::getCurrentCUDAStream());
+  nvte_compute_amax(te_input.data(), fake_te_output.data(), torch_stable::getCurrentCUDAStream());
 }
 
-void fused_amax_and_scale_update_after_reduction(const at::Tensor& amax_reduction_buffer,
-                                                 std::vector<at::Tensor> amax_histories,
-                                                 std::vector<at::Tensor> scales,
+void fused_amax_and_scale_update_after_reduction(const torch_stable::Tensor& amax_reduction_buffer,
+                                                 std::vector<torch_stable::Tensor> amax_histories,
+                                                 std::vector<torch_stable::Tensor> scales,
                                                  const std::string& amax_compute_algo,
                                                  DType fp8_dtype, float margin) {
   size_t num_tensors = amax_histories.size();
@@ -55,7 +53,7 @@ void fused_amax_and_scale_update_after_reduction(const at::Tensor& amax_reductio
   nvte_delayed_scaling_recipe_amax_and_scale_update_after_reduction(
       makeTransformerEngineTensor(amax_reduction_buffer).data(), te_amax_histories.data(),
       te_scales.data(), num_tensors, amax_compute_algo.c_str(), static_cast<NVTEDType>(fp8_dtype),
-      margin, at::cuda::getCurrentCUDAStream());
+      margin, torch_stable::getCurrentCUDAStream());
 }
 
 }  // namespace transformer_engine::pytorch

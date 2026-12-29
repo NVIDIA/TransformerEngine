@@ -42,6 +42,15 @@ Build Configuration
    :Default: Auto-detected
    :Description: Comma-separated list of frameworks to build support for (``pytorch``, ``jax``, ``all``, or ``none``). If not specified, automatically detects installed frameworks.
 
+.. envvar:: NVTE_USE_TORCH_STABLE_API
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Experimentally use ``torch::stable`` in migrated PyTorch extension code.
+                 Requires PyTorch 2.15 or newer at build time. The remaining extension code
+                 still uses the full PyTorch ABI, so the resulting binary remains tied to
+                 the PyTorch version used to build it.
+
 .. envvar:: NVTE_USE_CCACHE
 
    :Type: ``int`` (0 or 1)

@@ -55,6 +55,8 @@
 #include "c10/util/ArrayRef.h"
 #include "common/util/logging.h"
 #include "extensions/pybind_dtype_caster.h"
+#include "extensions/stable_tensor_caster.h"
+#include "torch_tensor.h"
 
 namespace transformer_engine::pytorch {
 
@@ -537,33 +539,6 @@ inline at::ScalarType GetATenDType(transformer_engine::DType t) {
   }
 }
 
-inline transformer_engine::DType GetTransformerEngineDType(at::ScalarType t) {
-  switch (t) {
-    case at::kFloat8_e4m3fn:
-      return transformer_engine::DType::kFloat8E4M3;
-    case at::kFloat8_e5m2:
-      return transformer_engine::DType::kFloat8E5M2;
-    case at::kHalf:
-      return transformer_engine::DType::kFloat16;
-    case at::kFloat:
-      return transformer_engine::DType::kFloat32;
-    case at::kBFloat16:
-      return transformer_engine::DType::kBFloat16;
-    case at::kBool:
-      return transformer_engine::DType::kByte;
-    case torch::kByte:
-      return transformer_engine::DType::kByte;
-    case torch::kInt16:
-      return transformer_engine::DType::kInt16;
-    case torch::kInt32:
-      return transformer_engine::DType::kInt32;
-    case torch::kInt64:
-      return transformer_engine::DType::kInt64;
-    default:
-      NVTE_ERROR("Invalid type (", static_cast<int>(t), ").");
-  }
-}
-
 inline transformer_engine::DType GetTransformerEngineDType(int DType_value) {
   return static_cast<transformer_engine::DType>(DType_value);
 }
@@ -588,8 +563,6 @@ transformer_engine::TensorWrapper makeTransformerEngineTensor(
 transformer_engine::TensorWrapper makeTransformerEngineTensor(void* data_ptr,
                                                               const NVTEShape& shape,
                                                               const transformer_engine::DType type);
-
-transformer_engine::TensorWrapper makeTransformerEngineTensor(at::Tensor tensor);
 
 std::tuple<std::vector<transformer_engine::TensorWrapper>, std::vector<std::vector<NVTETensor>>,
            std::vector<NVTETensor*>, size_t, size_t>
@@ -625,8 +598,6 @@ std::vector<size_t> convertShape(const NVTEShape& shape);
 size_t roundup(size_t value, size_t multiple);
 
 size_t ceildiv(size_t numer, size_t denom);
-
-NVTEShape convertTorchShape(const c10::IntArrayRef torch_shape);
 
 std::vector<size_t> convert_shape_back_from_fp4(const std::vector<size_t>& shape, bool transpose);
 
