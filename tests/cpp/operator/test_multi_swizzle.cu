@@ -265,7 +265,8 @@ TEST(MultiTensorSwizzleTest, NVFP4FullWidthChunkLaunchSplitting) {
 TEST(MultiTensorSwizzleTest, RowwiseMixedSharedMemoryFallback) {
   using namespace test;
   // The first tensor fits the full-width shared-memory limit, but the second does not.
-  const std::vector<std::pair<size_t, size_t>> shapes{{128, 7168}, {128, 8064}};
+  const std::vector<std::pair<size_t, size_t>> shapes{
+      {128, 7168}, {128, 8064}, {128, 8448}};
   std::vector<std::unique_ptr<Tensor>> inputs;
   std::vector<std::unique_ptr<Tensor>> outputs;
   std::vector<NVTETensor> input_handles;
