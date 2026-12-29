@@ -9,7 +9,7 @@ BUILD_METAPACKAGE=${2:-true}
 BUILD_COMMON=${3:-true}
 BUILD_PYTORCH=${4:-true}
 BUILD_JAX=${5:-true}
-CUDA_MAJOR=${6:-12}
+CUDA_MAJOR=${6:-13}
 
 export NVTE_RELEASE_BUILD=1
 export PIP_CONSTRAINT=""
@@ -61,14 +61,14 @@ fi
 
 if $BUILD_PYTORCH ; then
 	cd /TransformerEngine/transformer_engine/pytorch
-	/opt/python/cp310-cp310/bin/pip install torch
+	/opt/python/cp310-cp310/bin/pip install torch --index-url "https://download.pytorch.org/whl/cu${CUDA_MAJOR}0"
 	/opt/python/cp310-cp310/bin/python setup.py sdist 2>&1 | tee /wheelhouse/logs/torch.txt
 	cp dist/* /wheelhouse/
 fi
 
 if $BUILD_JAX ; then
 	cd /TransformerEngine/transformer_engine/jax
-	/opt/python/cp310-cp310/bin/pip install "jax[cuda${CUDA_MAJOR}_local]" jaxlib
-	/opt/python/cp310-cp310/bin/python setup.py sdist 2>&1 | tee /wheelhouse/logs/jax.txt
+	/opt/python/cp311-cp311/bin/pip install setuptools pybind11[global] 'nvidia-cudnn-frontend>=1.35.1' "jax[cuda${CUDA_MAJOR}_local]" jaxlib
+	/opt/python/cp311-cp311/bin/python setup.py sdist 2>&1 | tee /wheelhouse/logs/jax.txt
 	cp dist/* /wheelhouse/
 fi

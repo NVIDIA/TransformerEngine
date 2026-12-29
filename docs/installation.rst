@@ -12,8 +12,8 @@ Prerequisites
 .. _driver link: https://www.nvidia.com/drivers
 
 1. Linux x86_64
-2. `CUDA 12.1+ (12.8+ for Blackwell support) <https://developer.nvidia.com/cuda-downloads>`__
-3. |driver link|_ supporting CUDA 12.1 or later.
+2. `CUDA 13.0+ <https://developer.nvidia.com/cuda-downloads>`__
+3. |driver link|_ supporting CUDA 13.0 or later.
 4. `cuDNN 9.18.1 <https://developer.nvidia.com/cudnn>`__ or later.
 5. `cuDNN Frontend 1.35.1 <https://pypi.org/project/nvidia-cudnn-frontend/>`__ or later.
 6. `apache-tvm-ffi 0.1.12 <https://pypi.org/project/apache-tvm-ffi/>`__ or later.
@@ -55,7 +55,7 @@ The core package from Transformer Engine (without any framework extensions) can 
 
     pip3 install transformer_engine[core]
 
-By default, this will install the core library compiled for CUDA 12. The cuda major version can be specified by modified the extra dependency to `core_cu12` or `core_cu13`.
+By default, this will install the core library compiled for CUDA 13. The CUDA major version can be specified explicitly via the `core_cu13` extra dependency.
 
 pip - from GitHub
 -----------------
@@ -63,8 +63,8 @@ pip - from GitHub
 Additional Prerequisites
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
-1. [For PyTorch support] `PyTorch <https://pytorch.org/>`__ with GPU support, version >= 2.8.
-2. [For JAX support] `JAX <https://github.com/google/jax/>`__ with GPU support, version >= 0.5.3.
+1. [For PyTorch support] `PyTorch <https://pytorch.org/>`__ with GPU support, version >= 2.9.
+2. [For JAX support] `JAX <https://github.com/google/jax/>`__ with GPU support, version >= 0.7.0.
 3. Python development headers (``Python.h``), e.g. ``python3-dev`` on Debian/Ubuntu or
    ``python3-devel`` on RHEL-based systems.
 

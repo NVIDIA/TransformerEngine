@@ -67,15 +67,15 @@ def get_cuda_major_version() -> int:
     ), "GPU backend is required to build TE jax extensions."
 
     # Jax currently does not have any stable/public method to get cuda version.
-    # Try using internal function and default to cuda12 if not found.
+    # Try using internal function and default to cuda13 if not found.
     try:
         cuda_version = jax._src.lib.cuda_versions.cuda_runtime_get_version()
         cuda_major_version = cuda_version // 1000
     except AttributeError:
-        cuda_version = os.getenv("CUDA_VERSION", "12")
+        cuda_version = os.getenv("CUDA_VERSION", "13")
         cuda_major_version = int(cuda_version.split(".")[0])
 
-    assert cuda_major_version in (12, 13), f"Unsupported cuda version {cuda_version}."
+    assert cuda_major_version == 13, f"Unsupported cuda version {cuda_version}."
     return cuda_major_version
 
 

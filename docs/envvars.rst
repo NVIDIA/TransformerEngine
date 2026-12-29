@@ -111,8 +111,8 @@ CUDA Configuration
 .. envvar:: NVTE_CUDA_ARCHS
 
    :Type: ``str``
-   :Default: Auto-detected based on CUDA version
-   :Description: Semicolon-separated list of CUDA compute architectures to compile for (e.g., ``"80;90"`` for A100 and H100, or ``"75;80;89;90"``). If not set, automatically determined based on the installed CUDA Toolkit version. CUDA 13.0+ defaults to ``"75;80;89;90;100;120"``, CUDA 12.8+ defaults to ``"70;80;89;90;100;120"``, and earlier versions default to ``"70;80;89;90"``. Setting this can significantly reduce build time and binary size by targeting only the GPU architectures you need.
+   :Default: ``"75;80;89;90;100;120"``
+   :Description: Semicolon-separated list of CUDA compute architectures to compile for (e.g., ``"80;90"`` for A100 and H100, or ``"75;80;89;90"``). If not set, defaults to ``"75;80;89;90;100;120"``. Setting this can significantly reduce build time and binary size by targeting only the GPU architectures you need.
 
 .. envvar:: NVTE_CUDA_INCLUDE_DIR
 

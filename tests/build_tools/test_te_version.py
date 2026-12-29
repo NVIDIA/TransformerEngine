@@ -135,7 +135,7 @@ def test_appends_commit(raw_version, monkeypatch, raw, commit, expected):
 @pytest.mark.parametrize("raw", ["3.0.0", "3.0.0-dev.0", "1.2.3-rc.1", "4.5.6-dev.123+gabc1234"])
 def test_framework_wheel_filename_is_valid(raw_version, raw):
     raw_version(raw)
-    wheel_version = append_local_version(te_version(), "cu12torch2.9.1cxx11abiTRUE")
+    wheel_version = append_local_version(te_version(), "cu13torch2.9.1cxx11abiTRUE")
     name, version, _, _ = parse_wheel_filename(
         f"transformer_engine_torch-{wheel_version}-cp312-cp312-linux_x86_64.whl"
     )

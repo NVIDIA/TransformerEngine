@@ -331,7 +331,7 @@ def nccl_root_path() -> Optional[Path]:
             return nccl_root
 
     # Check NCCL Python packages
-    for package_name in ["nvidia-nccl-cu13", "nvidia-nccl-cu12"]:
+    for package_name in ["nvidia-nccl-cu13"]:
         try:
             nccl_distribution = distribution(package_name)
         except PackageNotFoundError:
@@ -427,13 +427,7 @@ def cudnn_frontend_include_path() -> Path:
 def cuda_archs() -> str:
     archs = os.getenv("NVTE_CUDA_ARCHS")
     if archs is None:
-        version = cuda_version()
-        if version >= (13, 0):
-            archs = "75;80;89;90;100;120"
-        elif version >= (12, 8):
-            archs = "70;80;89;90;100;120"
-        else:
-            archs = "70;80;89;90"
+        archs = "75;80;89;90;100;120"
     return archs
 
 
@@ -472,8 +466,8 @@ def cuda_version() -> Tuple[int, ...]:
     """CUDA Toolkit version as a (major, minor) tuple.
 
     Try to get cuda version by locating the nvcc executable and running nvcc --version. If
-    nvcc is not found, look for the cuda runtime package pip `nvidia-cuda-runtime-cu12`
-    and check pip version.
+    nvcc is not found, look for the cuda runtime package pip `nvidia-cuda-runtime` or
+    `nvidia-cuda-runtime-cu13` and check pip version.
     """
 
     if (nvcc_bin := nvcc_path()) is not None:
@@ -488,7 +482,7 @@ def cuda_version() -> Tuple[int, ...]:
         return tuple(int(v) for v in version)
 
     version_str: Optional[str] = None
-    package_names = ["nvidia-cuda-runtime", "nvidia-cuda-runtime-cu13", "nvidia-cuda-runtime-cu12"]
+    package_names = ["nvidia-cuda-runtime", "nvidia-cuda-runtime-cu13"]
 
     for package_name in package_names:
         try:

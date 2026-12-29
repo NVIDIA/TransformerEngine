@@ -162,7 +162,7 @@ def get_te_core_package_info() -> Tuple[bool, str, str]:
     Returns the module name and version if found.
     """
 
-    te_core_packages = ("transformer-engine-cu12", "transformer-engine-cu13")
+    te_core_packages = ("transformer-engine-cu13",)
     for package in te_core_packages:
         if _is_package_installed(package):
             return True, package, version(package)
@@ -280,8 +280,8 @@ def sanity_checks_for_pypi_installation() -> None:
             "Found empty `transformer-engine` meta package installed. "
             "Install `transformer-engine` with framework extensions via"
             "'pip3 install --no-build-isolation transformer-engine[pytorch,jax]==VERSION'"
-            " or 'pip3 install transformer-engine[core]` for the TE core lib only. The `core_cu12`"
-            " or `core_cu13` extra deps can be used to specify CUDA version for the TE core lib."
+            " or 'pip3 install transformer-engine[core]` for the TE core lib only. The `core_cu13`"
+            " extra dep can be used to specify CUDA 13 for the TE core lib."
         )
 
 
@@ -331,8 +331,6 @@ def _nvidia_cudart_include_dir(cuda_major_version: int) -> str:
         nvidia_roots = tuple(Path(path) for path in nvidia.__path__)
 
     layouts = [f"cu{cuda_major_version}"]
-    if cuda_major_version == 12:
-        layouts.append("cuda_runtime")
 
     for layout in layouts:
         for nvidia_root in nvidia_roots:
@@ -357,7 +355,7 @@ def _load_cuda_library_from_python(lib_name: str, strict: bool = False):
     nvidia_dir = os.path.join(sysconfig.get_path("purelib"), "nvidia")
 
     # PyPI packages provided by nvidia libs exist
-    # in 4 possible locations inside `nvidia`.
+    # in 3 possible locations inside `nvidia`.
     # Check by order of priority.
     path_found = False
     if os.path.isdir(os.path.join(nvidia_dir, "cu13", lib_name)):
@@ -370,10 +368,6 @@ def _load_cuda_library_from_python(lib_name: str, strict: bool = False):
 
     if not path_found and os.path.isdir(os.path.join(nvidia_dir, lib_name)):
         so_paths = glob.glob(os.path.join(nvidia_dir, lib_name, f"lib/lib*{ext}.*[0-9]"))
-        path_found = len(so_paths) > 0
-
-    if not path_found:
-        so_paths = glob.glob(os.path.join(nvidia_dir, f"cuda_{lib_name}", f"lib/lib*{ext}.*[0-9]"))
         path_found = len(so_paths) > 0
 
     ctypes_handles = []
@@ -542,8 +536,13 @@ if "NVTE_PROJECT_BUILDING" not in os.environ or bool(int(os.getenv("NVTE_RELEASE
 
     _TE_LIB_CTYPES = _load_core_library()
 
-    # Needed to find the correct headers for NVRTC kernels.
     _cuda_major_version = _cuda_runtime_major(_TE_LIB_CTYPES)
+    if _cuda_major_version is not None and _cuda_major_version < 13:
+        raise RuntimeError(
+            f"Transformer Engine requires CUDA 13.0 or newer, but found CUDA {_cuda_major_version}."
+        )
+
+    # Needed to find the correct headers for NVRTC kernels.
     if not os.getenv("NVTE_CUDA_INCLUDE_DIR") and _cuda_major_version is not None:
         cuda_include_dir = _nvidia_cudart_include_dir(_cuda_major_version)
         if cuda_include_dir:

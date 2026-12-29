@@ -82,19 +82,13 @@ endfunction()
 
 # CUDA Toolkit
 find_package(CUDAToolkit REQUIRED)
-if (CUDAToolkit_VERSION VERSION_LESS 12.1)
-  message(FATAL_ERROR "CUDA 12.1+ is required, but found CUDA ${CUDAToolkit_VERSION}")
+if (CUDAToolkit_VERSION VERSION_LESS 13.0)
+  message(FATAL_ERROR "CUDA 13.0+ is required, but found CUDA ${CUDAToolkit_VERSION}")
 endif()
 
 # Process GPU architectures
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-  if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13.0)
-    set(CMAKE_CUDA_ARCHITECTURES 75 80 89 90 100 120)
-  elseif (CUDAToolkit_VERSION VERSION_GREATER_EQUAL 12.8)
-    set(CMAKE_CUDA_ARCHITECTURES 70 80 89 90 100 120)
-  else ()
-    set(CMAKE_CUDA_ARCHITECTURES 70 80 89 90)
-  endif()
+  set(CMAKE_CUDA_ARCHITECTURES 75 80 89 90 100 120)
 endif()
 
 # Process CMAKE_CUDA_ARCHITECTURES to separate standard, generic, and specific architectures.
@@ -110,24 +104,13 @@ list(FIND CMAKE_CUDA_ARCHITECTURES "100" arch_100_index)
 if(NOT arch_100_index EQUAL -1)
   list(REMOVE_ITEM CMAKE_CUDA_ARCHITECTURES "100")
   list(APPEND NVTE_GENERIC_ARCHS "100")
-  list(APPEND NVTE_SPECIFIC_ARCHS "100a")
-  if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 12.9)
-    list(APPEND NVTE_SPECIFIC_ARCHS "103a")
-  endif()
+  list(APPEND NVTE_SPECIFIC_ARCHS "100a" "103a")
   if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13.4)
     list(APPEND NVTE_SPECIFIC_ARCHS "107a")
   endif()
 endif()
 
-# Check for architecture 101 (if we see this we are in toolkit <= 12.9)
-list(FIND CMAKE_CUDA_ARCHITECTURES "101" arch_101_index)
-if(NOT arch_101_index EQUAL -1)
-  list(REMOVE_ITEM CMAKE_CUDA_ARCHITECTURES "101")
-  list(APPEND NVTE_GENERIC_ARCHS "101")
-  list(APPEND NVTE_SPECIFIC_ARCHS "101a")
-endif()
-
-# Check for architecture 110 (if we see this we are in toolkit >= 13.0)
+# Check for architecture 110
 list(FIND CMAKE_CUDA_ARCHITECTURES "110" arch_110_index)
 if(NOT arch_110_index EQUAL -1)
   list(REMOVE_ITEM CMAKE_CUDA_ARCHITECTURES "110")
@@ -140,11 +123,7 @@ list(FIND CMAKE_CUDA_ARCHITECTURES "120" arch_120_index)
 if(NOT arch_120_index EQUAL -1)
   list(REMOVE_ITEM CMAKE_CUDA_ARCHITECTURES "120")
   list(APPEND NVTE_GENERIC_ARCHS "120")
-  if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 12.9)
-    list(APPEND NVTE_SPECIFIC_ARCHS "120f")
-  else()
-    list(APPEND NVTE_SPECIFIC_ARCHS "120a")
-  endif()
+  list(APPEND NVTE_SPECIFIC_ARCHS "120f")
 endif()
 
 # Move remaining standard (pre-Blackwell) architectures into NVTE_STANDARD_ARCHS.
@@ -810,13 +789,8 @@ endforeach()
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr")
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -O3")
 
-# Compress every embedded cubin. CUDA 13 supports size-optimized compression
-# without imposing an additional driver requirement. Keep CUDA 12 on its
-# legacy/default compression mode to preserve compatibility with pre-12.4 drivers.
-set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xfatbin -compress-all")
-if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13.0)
-  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --compress-mode=size")
-endif()
+# Compress every embedded cubin with size-optimized compression.
+set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xfatbin -compress-all --compress-mode=size")
 
 # Number of parallel build jobs
 if($ENV{MAX_JOBS})

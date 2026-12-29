@@ -91,8 +91,8 @@ extern "C" {
  *  scale per block of 32 elements. Rowwise and columnwise MXFP4 scales support
  *  compact and GEMM-swizzled layouts. Both data directions
  *  retain the logical orientation, packing two adjacent columns per byte.
- *  Quantization requires CUDA 12.8 or newer. MXFP4 does not support grouped
- *  quantization, fused activations, fused bias gradients, or 2D quantization.
+ *  MXFP4 does not support grouped quantization, fused activations, fused bias
+ *  gradients, or 2D quantization.
  */
 
 /*! \brief Casts input tensor to a quantized format.

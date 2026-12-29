@@ -25,7 +25,7 @@ from typing import List
 def install_requirements() -> List[str]:
     """Install dependencies for TE/PyTorch extensions."""
     return [
-        "torch>=2.8",
+        "torch>=2.9",
         "einops",
         "onnxscript",
         "onnx",
@@ -85,8 +85,8 @@ def setup_pytorch_extension(
     except FileNotFoundError:
         print("Could not determine CUDA version")
     else:
-        if version < (12, 0):
-            raise RuntimeError("Transformer Engine requires CUDA 12.0 or newer")
+        if version < (13, 0):
+            raise RuntimeError("Transformer Engine requires CUDA 13.0 or newer")
 
     setup_mpi_flags(include_dirs, cxx_flags)
 
