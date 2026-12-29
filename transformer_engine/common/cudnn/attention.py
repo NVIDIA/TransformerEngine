@@ -5,8 +5,28 @@
 """Construct SDPA graphs from immutable descriptors, without framework tensors."""
 
 from dataclasses import dataclass
+import re
 
 from .graph import TensorSpec, apply_tensor_spec, create_tensor
+
+
+# First cuDNN Frontend release whose sdpa_mxfp8 implements causal_exclude_own_block.
+_OWN_BLOCK_MIN_FRONTEND = (1, 33)
+
+
+def _require_own_block_frontend(cudnn):
+    """Reject a cuDNN Frontend that cannot build sdpa_mxfp8(causal_exclude_own_block=...).
+
+    Older releases accept the keyword when the graph is described and only fail when it is
+    lowered, so support selection would otherwise pass and the first forward would fail."""
+    version = getattr(cudnn, "__version__", "")
+    match = re.match(r"(\d+)\.(\d+)", version)
+    if match is None or tuple(map(int, match.groups())) < _OWN_BLOCK_MIN_FRONTEND:
+        raise ValueError(
+            "MXFP8 causal attention without future-token scale leakage requires a cuDNN"
+            " Frontend whose sdpa_mxfp8 accepts causal_exclude_own_block (1.33.0 or later);"
+            f" found {version or 'an unknown version'}."
+        )
 
 
 @dataclass(frozen=True)
@@ -29,6 +49,7 @@ class AttentionOptions:
     paged_max_seqlen_kv: int = 0
     max_total_seqlen_q: int = 0
     max_total_seqlen_kv: int = 0
+    causal_exclude_own_block: int = 0
 
 
 @dataclass(frozen=True)
@@ -126,6 +147,11 @@ def build_attention_graph(cudnn, graph, spec, *, score_mod=None, score_mod_bprop
             kwargs["max_total_seq_len_kv"] = options.max_total_seqlen_kv
     else:
         kwargs["generate_stats"] = options.generate_stats
+        if options.causal_exclude_own_block:
+            # MXFP8 forward only: the causal mask also drops each query's own aligned block of
+            # keys, so every columnwise V scale read covers visible tokens only.
+            _require_own_block_frontend(cudnn)
+            kwargs["causal_exclude_own_block"] = options.causal_exclude_own_block
         if "max" in specs:
             kwargs["score_max"] = tensor("max")
         if options.paged_max_seqlen_kv:
@@ -154,7 +180,7 @@ def build_attention_graph(cudnn, graph, spec, *, score_mod=None, score_mod_bprop
                 v,
                 *scales,
                 *(tensor(name) for name in ("descale_s", "scale_s", "scale_o")),
-                **kwargs
+                **kwargs,
             )
             names = ("o", "stats", "amax_s", "amax_o")
         else:
@@ -182,13 +208,21 @@ def build_attention_graph(cudnn, graph, spec, *, score_mod=None, score_mod_bprop
                         "scale_dp",
                     )
                 ),
-                **kwargs
+                **kwargs,
             )
             names = ("dq", "dk", "dv", "amax_dq", "amax_dk", "amax_dv", "amax_dp")
     else:
         if not options.backward:
             scales = [tensor(name) for name in ("descale_q", "descale_k", "descale_v")]
-            outputs = graph.sdpa_mxfp8(q, k, v, *scales, **kwargs)
+            try:
+                outputs = graph.sdpa_mxfp8(q, k, v, *scales, **kwargs)
+            except TypeError as exc:
+                if options.causal_exclude_own_block and "causal_exclude_own_block" in str(exc):
+                    raise ValueError(
+                        "MXFP8 causal attention without future-token scale leakage requires a"
+                        " cuDNN Frontend whose sdpa_mxfp8 accepts causal_exclude_own_block."
+                    ) from exc
+                raise
             names = ("o", "stats", "amax_o")
         else:
             outputs = graph.sdpa_mxfp8_backward(
@@ -214,7 +248,7 @@ def build_attention_graph(cudnn, graph, spec, *, score_mod=None, score_mod_bprop
                         "descale_do_t",
                     )
                 ),
-                **kwargs
+                **kwargs,
             )
             names = ("dq", "dk", "dv", "amax_dq", "amax_dk", "amax_dv")
 
