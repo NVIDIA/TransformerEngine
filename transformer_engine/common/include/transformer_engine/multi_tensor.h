@@ -72,6 +72,24 @@ void nvte_multi_tensor_unscale_l2norm_cuda(int chunk_size, NVTETensor noop_flag,
                                            bool per_tensor, int max_chunks_per_tensor,
                                            cudaStream_t stream);
 
+/*!  \brief Counts exact zero elements (+0.0 and -0.0) for a list of tensors.
+ *
+ * \warning   This API is **experimental** and subject to change.
+ *
+ *  \param[in]     chunk_size              Number of tensor elements processed by a CUDA block.
+ *  \param[in]     noop_flag               If this single element tensor has non-zero value, kernel will exit immediately.
+ *  \param[in]     tensor_lists            2D array of input tensors.
+ *  \param[in]     num_tensor_lists        Size (dim0) of tensor_lists.
+ *  \param[in]     num_tensors_per_list    Size (dim1) of tensor_lists.
+ *  \param[in]     output                  Zero-initialized Int64 scratch space for per-block partial counts.
+ *  \param[out]    ret                     Single-element Int64 tensor holding the total zero count.
+ *  \param[in]     stream                  CUDA stream used for this operation.
+ */
+void nvte_multi_tensor_count_zeros_cuda(int chunk_size, NVTETensor noop_flag,
+                                        NVTETensor **tensor_lists, const size_t num_tensor_lists,
+                                        const size_t num_tensors_per_list, NVTETensor output,
+                                        NVTETensor ret, cudaStream_t stream);
+
 /*!  \brief Compute and apply gradient update to parameters for Adam optimizer.
  *
  * \warning   This API is **experimental** and subject to change.

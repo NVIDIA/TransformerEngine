@@ -49,6 +49,44 @@ struct FP8Data {
 template <>
 struct FP8Data<false> {};
 
+template <typename T>
+__device__ __forceinline__ bool is_aligned(const T *p) {
+  return (reinterpret_cast<uintptr_t>(p) % (ILP * sizeof(T))) == 0;
+}
+
+template <typename T>
+__device__ __forceinline__ void load_store(T *dst, const T *src, int64_t dst_offset,
+                                           int64_t src_offset) {
+  typedef typename std::aligned_storage<ILP * sizeof(T), ILP * alignof(T)>::type LT;
+  ((LT *)dst)[dst_offset] = ((const LT *)src)[src_offset];  // NOLINT(*)
+}
+
+__device__ __forceinline__ void adam_update(MATH_T &r_g, MATH_T &r_p, MATH_T &r_m, MATH_T &r_v,
+                                            const float beta1, const float beta2,
+                                            const float beta1_correction,
+                                            const float beta2_correction, const float epsilon,
+                                            const float lr, const adamMode_t mode,
+                                            const float decay) {
+  if (mode == ADAM_MODE_0) {  // L2
+    r_g = r_g + (decay * r_p);
+    r_m = beta1 * r_m + (1 - beta1) * r_g;
+    r_v = beta2 * r_v + (1 - beta2) * r_g * r_g;
+    MATH_T next_m_unbiased = r_m / beta1_correction;
+    MATH_T next_v_unbiased = r_v / beta2_correction;
+    MATH_T denom = sqrtf(next_v_unbiased) + epsilon;
+    MATH_T update = next_m_unbiased / denom;
+    r_p = r_p - (lr * update);
+  } else {  // weight decay
+    r_m = beta1 * r_m + (1 - beta1) * r_g;
+    r_v = beta2 * r_v + (1 - beta2) * r_g * r_g;
+    MATH_T next_m_unbiased = r_m / beta1_correction;
+    MATH_T next_v_unbiased = r_v / beta2_correction;
+    MATH_T denom = sqrtf(next_v_unbiased) + epsilon;
+    MATH_T update = (next_m_unbiased / denom) + (decay * r_p);
+    r_p = r_p - (lr * update);
+  }
+}
+
 template <typename PARAM_T, typename GRAD_T, typename FULL_T, typename MOMENT_T, typename index_t>
 struct AdamFunctorMaster {
   static constexpr bool is_fp8_type = is_fp8<PARAM_T>::value;
@@ -65,13 +103,11 @@ struct AdamFunctorMaster {
 
     FP8Data<is_fp8_type> fp8_data;
 
-    index_t tensor_loc = tl.block_to_tensor[blockIdx.x];
-
-    // potentially use to pass in list of scalar
-    // int tensor_num = tl.start_tensor_this_launch + tensor_loc;
-
-    index_t chunk_idx = tl.block_to_chunk[blockIdx.x];
-    index_t n = tl.sizes[tensor_loc];
+    int tensor_loc;
+    int64_t chunk_idx_64;
+    tl.get_tensor_and_chunk(blockIdx.x, tensor_loc, chunk_idx_64);
+    index_t chunk_idx = static_cast<index_t>(chunk_idx_64);
+    index_t n = static_cast<index_t>(tl.sizes[tensor_loc]);
 
     GRAD_T *g = reinterpret_cast<GRAD_T *>(tl.addresses[0][tensor_loc]);
     g += chunk_idx * chunk_size;
@@ -89,6 +125,7 @@ struct AdamFunctorMaster {
     p_master += chunk_idx * chunk_size;
 
     n -= chunk_idx * chunk_size;
+    const index_t chunk_len = n < chunk_size ? n : chunk_size;
 
     if constexpr (is_fp8_type) {
       float *scale_ptr = reinterpret_cast<float *>(tl.fp8_meta_addresses[0][tensor_loc]);
@@ -99,62 +136,83 @@ struct AdamFunctorMaster {
       fp8_data.max = 0;
     }
 
-    // see note in multi_tensor_scale_kernel.cu
-    for (index_t i_start = 0; i_start < n && i_start < chunk_size; i_start += blockDim.x * ILP) {
-      MATH_T r_g[ILP];
-      MATH_T r_p[ILP];
-      MATH_T r_m[ILP];
-      MATH_T r_v[ILP];
+    if (chunk_len % ILP == 0 && is_aligned(g) && is_aligned(p) && is_aligned(m) && is_aligned(v) &&
+        is_aligned(p_master)) {
+      GRAD_T g_vec[ILP];
+      FULL_T pm_vec[ILP];
+      MOMENT_T m_vec[ILP];
+      MOMENT_T v_vec[ILP];
+      PARAM_T p_vec[ILP];
+      for (index_t i_start = threadIdx.x; i_start * ILP < chunk_len; i_start += blockDim.x) {
+        load_store(g_vec, g, 0, i_start);
+        load_store(pm_vec, p_master, 0, i_start);
+        load_store(m_vec, m, 0, i_start);
+        load_store(v_vec, v, 0, i_start);
 #pragma unroll
-      for (int ii = 0; ii < ILP; ii++) {
-        int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) {
-          r_g[ii] = static_cast<MATH_T>(g[i]);
-          r_p[ii] = static_cast<MATH_T>(p_master[i]);
-          r_m[ii] = static_cast<MATH_T>(m[i]);
-          r_v[ii] = static_cast<MATH_T>(v[i]);
-        } else {
-          r_g[ii] = MATH_T(0);
-          r_p[ii] = MATH_T(0);
-          r_m[ii] = MATH_T(0);
-          r_v[ii] = MATH_T(0);
-        }
-      }
-#pragma unroll
-      for (int ii = 0; ii < ILP; ii++) {
-        if (mode == ADAM_MODE_0) {  // L2
-          r_g[ii] = r_g[ii] + (decay * r_p[ii]);
-          r_m[ii] = beta1 * r_m[ii] + (1 - beta1) * r_g[ii];
-          r_v[ii] = beta2 * r_v[ii] + (1 - beta2) * r_g[ii] * r_g[ii];
-          MATH_T next_m_unbiased = r_m[ii] / beta1_correction;
-          MATH_T next_v_unbiased = r_v[ii] / beta2_correction;
-          MATH_T denom = sqrtf(next_v_unbiased) + epsilon;
-          MATH_T update = next_m_unbiased / denom;
-          r_p[ii] = r_p[ii] - (lr * update);
-        } else {  // weight decay
-          r_m[ii] = beta1 * r_m[ii] + (1 - beta1) * r_g[ii];
-          r_v[ii] = beta2 * r_v[ii] + (1 - beta2) * r_g[ii] * r_g[ii];
-          MATH_T next_m_unbiased = r_m[ii] / beta1_correction;
-          MATH_T next_v_unbiased = r_v[ii] / beta2_correction;
-          MATH_T denom = sqrtf(next_v_unbiased) + epsilon;
-          MATH_T update = (next_m_unbiased / denom) + (decay * r_p[ii]);
-          r_p[ii] = r_p[ii] - (lr * update);
-        }
-      }
-
-#pragma unroll
-      for (int ii = 0; ii < ILP; ii++) {
-        int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) {
-          p_master[i] = static_cast<FULL_T>(r_p[ii]);
-          m[i] = static_cast<MOMENT_T>(r_m[ii]);
-          v[i] = static_cast<MOMENT_T>(r_v[ii]);
+        for (int ii = 0; ii < ILP; ii++) {
+          MATH_T r_g = static_cast<MATH_T>(g_vec[ii]);
+          MATH_T r_p = static_cast<MATH_T>(pm_vec[ii]);
+          MATH_T r_m = static_cast<MATH_T>(m_vec[ii]);
+          MATH_T r_v = static_cast<MATH_T>(v_vec[ii]);
+          adam_update(r_g, r_p, r_m, r_v, beta1, beta2, beta1_correction, beta2_correction, epsilon,
+                      lr, mode, decay);
+          pm_vec[ii] = static_cast<FULL_T>(r_p);
+          m_vec[ii] = static_cast<MOMENT_T>(r_m);
+          v_vec[ii] = static_cast<MOMENT_T>(r_v);
           if constexpr (is_fp8_type) {
             __builtin_assume(fp8_data.max >= 0);
-            fp8_data.max = fmaxf(fabsf(r_p[ii]), fp8_data.max);
-            p[i] = static_cast<PARAM_T>(r_p[ii] * fp8_data.scale);
+            fp8_data.max = fmaxf(fabsf(r_p), fp8_data.max);
+            p_vec[ii] = static_cast<PARAM_T>(r_p * fp8_data.scale);
           } else {
-            p[i] = static_cast<PARAM_T>(r_p[ii]);
+            p_vec[ii] = static_cast<PARAM_T>(r_p);
+          }
+        }
+        load_store(p_master, pm_vec, i_start, 0);
+        load_store(m, m_vec, i_start, 0);
+        load_store(v, v_vec, i_start, 0);
+        load_store(p, p_vec, i_start, 0);
+      }
+    } else {
+      // see note in multi_tensor_scale_kernel.cu
+      for (index_t i_start = 0; i_start < chunk_len; i_start += blockDim.x * ILP) {
+        MATH_T r_g[ILP];
+        MATH_T r_p[ILP];
+        MATH_T r_m[ILP];
+        MATH_T r_v[ILP];
+#pragma unroll
+        for (int ii = 0; ii < ILP; ii++) {
+          index_t i = i_start + threadIdx.x + ii * blockDim.x;
+          if (i < chunk_len) {
+            r_g[ii] = static_cast<MATH_T>(g[i]);
+            r_p[ii] = static_cast<MATH_T>(p_master[i]);
+            r_m[ii] = static_cast<MATH_T>(m[i]);
+            r_v[ii] = static_cast<MATH_T>(v[i]);
+          } else {
+            r_g[ii] = MATH_T(0);
+            r_p[ii] = MATH_T(0);
+            r_m[ii] = MATH_T(0);
+            r_v[ii] = MATH_T(0);
+          }
+        }
+#pragma unroll
+        for (int ii = 0; ii < ILP; ii++) {
+          adam_update(r_g[ii], r_p[ii], r_m[ii], r_v[ii], beta1, beta2, beta1_correction,
+                      beta2_correction, epsilon, lr, mode, decay);
+        }
+#pragma unroll
+        for (int ii = 0; ii < ILP; ii++) {
+          index_t i = i_start + threadIdx.x + ii * blockDim.x;
+          if (i < chunk_len) {
+            p_master[i] = static_cast<FULL_T>(r_p[ii]);
+            m[i] = static_cast<MOMENT_T>(r_m[ii]);
+            v[i] = static_cast<MOMENT_T>(r_v[ii]);
+            if constexpr (is_fp8_type) {
+              __builtin_assume(fp8_data.max >= 0);
+              fp8_data.max = fmaxf(fabsf(r_p[ii]), fp8_data.max);
+              p[i] = static_cast<PARAM_T>(r_p[ii] * fp8_data.scale);
+            } else {
+              p[i] = static_cast<PARAM_T>(r_p[ii]);
+            }
           }
         }
       }
@@ -183,10 +241,11 @@ struct AdamFunctorMasterParamRemainder {
                                              const float beta1_correction,
                                              const float beta2_correction, const float epsilon,
                                              const float lr, adamMode_t mode, const float decay) {
-    index_t tensor_loc = tl.block_to_tensor[blockIdx.x];
-
-    index_t chunk_idx = tl.block_to_chunk[blockIdx.x];
-    index_t n = tl.sizes[tensor_loc];
+    int tensor_loc;
+    int64_t chunk_idx_64;
+    tl.get_tensor_and_chunk(blockIdx.x, tensor_loc, chunk_idx_64);
+    index_t chunk_idx = static_cast<index_t>(chunk_idx_64);
+    index_t n = static_cast<index_t>(tl.sizes[tensor_loc]);
 
     GRAD_T *g = reinterpret_cast<GRAD_T *>(tl.addresses[0][tensor_loc]);
     g += chunk_idx * chunk_size;
@@ -303,13 +362,11 @@ struct AdamFunctor {
     // if(*noop_gmem == 1)
     //   return;
 
-    index_t tensor_loc = tl.block_to_tensor[blockIdx.x];
-
-    // potentially use to pass in list of scalar
-    // int tensor_num = tl.start_tensor_this_launch + tensor_loc;
-
-    index_t chunk_idx = tl.block_to_chunk[blockIdx.x];
-    index_t n = tl.sizes[tensor_loc];
+    int tensor_loc;
+    int64_t chunk_idx_64;
+    tl.get_tensor_and_chunk(blockIdx.x, tensor_loc, chunk_idx_64);
+    index_t chunk_idx = static_cast<index_t>(chunk_idx_64);
+    index_t n = static_cast<index_t>(tl.sizes[tensor_loc]);
 
     GRAD_T *g = reinterpret_cast<GRAD_T *>(tl.addresses[0][tensor_loc]);
     g += chunk_idx * chunk_size;
@@ -324,56 +381,69 @@ struct AdamFunctor {
     v += chunk_idx * chunk_size;
 
     n -= chunk_idx * chunk_size;
+    const index_t chunk_len = n < chunk_size ? n : chunk_size;
 
-    // see note in multi_tensor_scale_kernel.cu
-    for (index_t i_start = 0; i_start < n && i_start < chunk_size; i_start += blockDim.x * ILP) {
-      MATH_T r_g[ILP];
-      MATH_T r_p[ILP];
-      MATH_T r_m[ILP];
-      MATH_T r_v[ILP];
+    if (chunk_len % ILP == 0 && is_aligned(g) && is_aligned(p) && is_aligned(m) && is_aligned(v)) {
+      GRAD_T g_vec[ILP];
+      PARAM_T p_vec[ILP];
+      MOMENT_T m_vec[ILP];
+      MOMENT_T v_vec[ILP];
+      for (index_t i_start = threadIdx.x; i_start * ILP < chunk_len; i_start += blockDim.x) {
+        load_store(g_vec, g, 0, i_start);
+        load_store(p_vec, p, 0, i_start);
+        load_store(m_vec, m, 0, i_start);
+        load_store(v_vec, v, 0, i_start);
 #pragma unroll
-      for (int ii = 0; ii < ILP; ii++) {
-        int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) {
-          r_g[ii] = static_cast<MATH_T>(g[i]);
-          r_p[ii] = static_cast<MATH_T>(p[i]);
-          r_m[ii] = static_cast<MATH_T>(m[i]);
-          r_v[ii] = static_cast<MATH_T>(v[i]);
-        } else {
-          r_g[ii] = MATH_T(0);
-          r_p[ii] = MATH_T(0);
-          r_m[ii] = MATH_T(0);
-          r_v[ii] = MATH_T(0);
+        for (int ii = 0; ii < ILP; ii++) {
+          MATH_T r_g = static_cast<MATH_T>(g_vec[ii]);
+          MATH_T r_p = static_cast<MATH_T>(p_vec[ii]);
+          MATH_T r_m = static_cast<MATH_T>(m_vec[ii]);
+          MATH_T r_v = static_cast<MATH_T>(v_vec[ii]);
+          adam_update(r_g, r_p, r_m, r_v, beta1, beta2, beta1_correction, beta2_correction, epsilon,
+                      lr, mode, decay);
+          p_vec[ii] = static_cast<PARAM_T>(r_p);
+          m_vec[ii] = static_cast<MOMENT_T>(r_m);
+          v_vec[ii] = static_cast<MOMENT_T>(r_v);
         }
+        load_store(p, p_vec, i_start, 0);
+        load_store(m, m_vec, i_start, 0);
+        load_store(v, v_vec, i_start, 0);
       }
+    } else {
+      // see note in multi_tensor_scale_kernel.cu
+      for (index_t i_start = 0; i_start < chunk_len; i_start += blockDim.x * ILP) {
+        MATH_T r_g[ILP];
+        MATH_T r_p[ILP];
+        MATH_T r_m[ILP];
+        MATH_T r_v[ILP];
 #pragma unroll
-      for (int ii = 0; ii < ILP; ii++) {
-        if (mode == ADAM_MODE_0) {  // L2
-          r_g[ii] = r_g[ii] + (decay * r_p[ii]);
-          r_m[ii] = beta1 * r_m[ii] + (1 - beta1) * r_g[ii];
-          r_v[ii] = beta2 * r_v[ii] + (1 - beta2) * r_g[ii] * r_g[ii];
-          MATH_T next_m_unbiased = r_m[ii] / beta1_correction;
-          MATH_T next_v_unbiased = r_v[ii] / beta2_correction;
-          MATH_T denom = sqrtf(next_v_unbiased) + epsilon;
-          MATH_T update = next_m_unbiased / denom;
-          r_p[ii] = r_p[ii] - (lr * update);
-        } else {  // weight decay
-          r_m[ii] = beta1 * r_m[ii] + (1 - beta1) * r_g[ii];
-          r_v[ii] = beta2 * r_v[ii] + (1 - beta2) * r_g[ii] * r_g[ii];
-          MATH_T next_m_unbiased = r_m[ii] / beta1_correction;
-          MATH_T next_v_unbiased = r_v[ii] / beta2_correction;
-          MATH_T denom = sqrtf(next_v_unbiased) + epsilon;
-          MATH_T update = (next_m_unbiased / denom) + (decay * r_p[ii]);
-          r_p[ii] = r_p[ii] - (lr * update);
+        for (int ii = 0; ii < ILP; ii++) {
+          index_t i = i_start + threadIdx.x + ii * blockDim.x;
+          if (i < chunk_len) {
+            r_g[ii] = static_cast<MATH_T>(g[i]);
+            r_p[ii] = static_cast<MATH_T>(p[i]);
+            r_m[ii] = static_cast<MATH_T>(m[i]);
+            r_v[ii] = static_cast<MATH_T>(v[i]);
+          } else {
+            r_g[ii] = MATH_T(0);
+            r_p[ii] = MATH_T(0);
+            r_m[ii] = MATH_T(0);
+            r_v[ii] = MATH_T(0);
+          }
         }
-      }
 #pragma unroll
-      for (int ii = 0; ii < ILP; ii++) {
-        int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) {
-          p[i] = static_cast<PARAM_T>(r_p[ii]);
-          m[i] = static_cast<MOMENT_T>(r_m[ii]);
-          v[i] = static_cast<MOMENT_T>(r_v[ii]);
+        for (int ii = 0; ii < ILP; ii++) {
+          adam_update(r_g[ii], r_p[ii], r_m[ii], r_v[ii], beta1, beta2, beta1_correction,
+                      beta2_correction, epsilon, lr, mode, decay);
+        }
+#pragma unroll
+        for (int ii = 0; ii < ILP; ii++) {
+          index_t i = i_start + threadIdx.x + ii * blockDim.x;
+          if (i < chunk_len) {
+            p[i] = static_cast<PARAM_T>(r_p[ii]);
+            m[i] = static_cast<MOMENT_T>(r_m[ii]);
+            v[i] = static_cast<MOMENT_T>(r_v[ii]);
+          }
         }
       }
     }
@@ -410,13 +480,11 @@ struct AdamCapturableFunctor {
     const float inv_scale = *inv_scale_ptr;
     const bool write_unscaled_grads = inv_scale != 1.0f;
 
-    index_t tensor_loc = tl.block_to_tensor[blockIdx.x];
-
-    // potentially use to pass in list of scalar
-    // int tensor_num = tl.start_tensor_this_launch + tensor_loc;
-
-    index_t chunk_idx = tl.block_to_chunk[blockIdx.x];
-    index_t n = tl.sizes[tensor_loc];
+    int tensor_loc;
+    int64_t chunk_idx_64;
+    tl.get_tensor_and_chunk(blockIdx.x, tensor_loc, chunk_idx_64);
+    index_t chunk_idx = static_cast<index_t>(chunk_idx_64);
+    index_t n = static_cast<index_t>(tl.sizes[tensor_loc]);
 
     GRAD_T *g = reinterpret_cast<GRAD_T *>(tl.addresses[0][tensor_loc]);
     g += chunk_idx * chunk_size;
@@ -431,65 +499,84 @@ struct AdamCapturableFunctor {
     v += chunk_idx * chunk_size;
 
     n -= chunk_idx * chunk_size;
+    const index_t chunk_len = n < chunk_size ? n : chunk_size;
 
-    // see note in multi_tensor_scale_kernel.cu
-    for (index_t i_start = 0; i_start < n && i_start < chunk_size; i_start += blockDim.x * ILP) {
-      MATH_T r_g[ILP];
-      MATH_T r_p[ILP];
-      MATH_T r_m[ILP];
-      MATH_T r_v[ILP];
-#pragma unroll
-      for (int ii = 0; ii < ILP; ii++) {
-        int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) {
-          r_g[ii] = static_cast<MATH_T>(g[i]) * inv_scale;
-          r_p[ii] = static_cast<MATH_T>(p[i]);
-          r_m[ii] = static_cast<MATH_T>(m[i]);
-          r_v[ii] = static_cast<MATH_T>(v[i]);
-        } else {
-          r_g[ii] = MATH_T(0);
-          r_p[ii] = MATH_T(0);
-          r_m[ii] = MATH_T(0);
-          r_v[ii] = MATH_T(0);
-        }
-      }
-      if (write_unscaled_grads) {
+    if (chunk_len % ILP == 0 && is_aligned(g) && is_aligned(p) && is_aligned(m) && is_aligned(v)) {
+      GRAD_T g_vec[ILP];
+      PARAM_T p_vec[ILP];
+      MOMENT_T m_vec[ILP];
+      MOMENT_T v_vec[ILP];
+      for (index_t i_start = threadIdx.x; i_start * ILP < chunk_len; i_start += blockDim.x) {
+        load_store(g_vec, g, 0, i_start);
+        load_store(p_vec, p, 0, i_start);
+        load_store(m_vec, m, 0, i_start);
+        load_store(v_vec, v, 0, i_start);
 #pragma unroll
         for (int ii = 0; ii < ILP; ii++) {
-          int i = i_start + threadIdx.x + ii * blockDim.x;
-          if (i < n && i < chunk_size) {
-            g[i] = static_cast<GRAD_T>(r_g[ii]);
+          MATH_T r_g = static_cast<MATH_T>(g_vec[ii]) * inv_scale;
+          if (write_unscaled_grads) {
+            g_vec[ii] = static_cast<GRAD_T>(r_g);
+          }
+          MATH_T r_p = static_cast<MATH_T>(p_vec[ii]);
+          MATH_T r_m = static_cast<MATH_T>(m_vec[ii]);
+          MATH_T r_v = static_cast<MATH_T>(v_vec[ii]);
+          adam_update(r_g, r_p, r_m, r_v, beta1, beta2, beta1_correction, beta2_correction, epsilon,
+                      lr, mode, decay);
+          p_vec[ii] = static_cast<PARAM_T>(r_p);
+          m_vec[ii] = static_cast<MOMENT_T>(r_m);
+          v_vec[ii] = static_cast<MOMENT_T>(r_v);
+        }
+        if (write_unscaled_grads) {
+          load_store(g, g_vec, i_start, 0);
+        }
+        load_store(p, p_vec, i_start, 0);
+        load_store(m, m_vec, i_start, 0);
+        load_store(v, v_vec, i_start, 0);
+      }
+    } else {
+      // see note in multi_tensor_scale_kernel.cu
+      for (index_t i_start = 0; i_start < chunk_len; i_start += blockDim.x * ILP) {
+        MATH_T r_g[ILP];
+        MATH_T r_p[ILP];
+        MATH_T r_m[ILP];
+        MATH_T r_v[ILP];
+#pragma unroll
+        for (int ii = 0; ii < ILP; ii++) {
+          index_t i = i_start + threadIdx.x + ii * blockDim.x;
+          if (i < chunk_len) {
+            r_g[ii] = static_cast<MATH_T>(g[i]) * inv_scale;
+            r_p[ii] = static_cast<MATH_T>(p[i]);
+            r_m[ii] = static_cast<MATH_T>(m[i]);
+            r_v[ii] = static_cast<MATH_T>(v[i]);
+          } else {
+            r_g[ii] = MATH_T(0);
+            r_p[ii] = MATH_T(0);
+            r_m[ii] = MATH_T(0);
+            r_v[ii] = MATH_T(0);
           }
         }
-      }
+        if (write_unscaled_grads) {
 #pragma unroll
-      for (int ii = 0; ii < ILP; ii++) {
-        if (mode == ADAM_MODE_0) {  // L2
-          r_g[ii] = r_g[ii] + (decay * r_p[ii]);
-          r_m[ii] = beta1 * r_m[ii] + (1 - beta1) * r_g[ii];
-          r_v[ii] = beta2 * r_v[ii] + (1 - beta2) * r_g[ii] * r_g[ii];
-          MATH_T next_m_unbiased = r_m[ii] / beta1_correction;
-          MATH_T next_v_unbiased = r_v[ii] / beta2_correction;
-          MATH_T denom = sqrtf(next_v_unbiased) + epsilon;
-          MATH_T update = next_m_unbiased / denom;
-          r_p[ii] = r_p[ii] - (lr * update);
-        } else {  // weight decay
-          r_m[ii] = beta1 * r_m[ii] + (1 - beta1) * r_g[ii];
-          r_v[ii] = beta2 * r_v[ii] + (1 - beta2) * r_g[ii] * r_g[ii];
-          MATH_T next_m_unbiased = r_m[ii] / beta1_correction;
-          MATH_T next_v_unbiased = r_v[ii] / beta2_correction;
-          MATH_T denom = sqrtf(next_v_unbiased) + epsilon;
-          MATH_T update = (next_m_unbiased / denom) + (decay * r_p[ii]);
-          r_p[ii] = r_p[ii] - (lr * update);
+          for (int ii = 0; ii < ILP; ii++) {
+            index_t i = i_start + threadIdx.x + ii * blockDim.x;
+            if (i < chunk_len) {
+              g[i] = static_cast<GRAD_T>(r_g[ii]);
+            }
+          }
         }
-      }
 #pragma unroll
-      for (int ii = 0; ii < ILP; ii++) {
-        int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) {
-          p[i] = static_cast<PARAM_T>(r_p[ii]);
-          m[i] = static_cast<MOMENT_T>(r_m[ii]);
-          v[i] = static_cast<MOMENT_T>(r_v[ii]);
+        for (int ii = 0; ii < ILP; ii++) {
+          adam_update(r_g[ii], r_p[ii], r_m[ii], r_v[ii], beta1, beta2, beta1_correction,
+                      beta2_correction, epsilon, lr, mode, decay);
+        }
+#pragma unroll
+        for (int ii = 0; ii < ILP; ii++) {
+          index_t i = i_start + threadIdx.x + ii * blockDim.x;
+          if (i < chunk_len) {
+            p[i] = static_cast<PARAM_T>(r_p[ii]);
+            m[i] = static_cast<MOMENT_T>(r_m[ii]);
+            v[i] = static_cast<MOMENT_T>(r_v[ii]);
+          }
         }
       }
     }
@@ -526,13 +613,11 @@ struct AdamCapturableMasterFunctor {
     const float inv_scale = *inv_scale_ptr;
     const bool write_unscaled_grads = inv_scale != 1.0f;
 
-    index_t tensor_loc = tl.block_to_tensor[blockIdx.x];
-
-    // potentially use to pass in list of scalar
-    // int tensor_num = tl.start_tensor_this_launch + tensor_loc;
-
-    index_t chunk_idx = tl.block_to_chunk[blockIdx.x];
-    index_t n = tl.sizes[tensor_loc];
+    int tensor_loc;
+    int64_t chunk_idx_64;
+    tl.get_tensor_and_chunk(blockIdx.x, tensor_loc, chunk_idx_64);
+    index_t chunk_idx = static_cast<index_t>(chunk_idx_64);
+    index_t n = static_cast<index_t>(tl.sizes[tensor_loc]);
 
     GRAD_T *g = reinterpret_cast<GRAD_T *>(tl.addresses[0][tensor_loc]);
     g += chunk_idx * chunk_size;
@@ -550,66 +635,89 @@ struct AdamCapturableMasterFunctor {
     p_master += chunk_idx * chunk_size;
 
     n -= chunk_idx * chunk_size;
+    const index_t chunk_len = n < chunk_size ? n : chunk_size;
 
-    // see note in multi_tensor_scale_kernel.cu
-    for (index_t i_start = 0; i_start < n && i_start < chunk_size; i_start += blockDim.x * ILP) {
-      MATH_T r_g[ILP];
-      MATH_T r_p[ILP];
-      MATH_T r_m[ILP];
-      MATH_T r_v[ILP];
-#pragma unroll
-      for (int ii = 0; ii < ILP; ii++) {
-        int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) {
-          r_g[ii] = static_cast<MATH_T>(g[i]) * inv_scale;
-          r_p[ii] = static_cast<MATH_T>(p_master[i]);
-          r_m[ii] = static_cast<MATH_T>(m[i]);
-          r_v[ii] = static_cast<MATH_T>(v[i]);
-        } else {
-          r_g[ii] = MATH_T(0);
-          r_p[ii] = MATH_T(0);
-          r_m[ii] = MATH_T(0);
-          r_v[ii] = MATH_T(0);
-        }
-      }
-      if (write_unscaled_grads) {
+    if (chunk_len % ILP == 0 && is_aligned(g) && is_aligned(p) && is_aligned(m) && is_aligned(v) &&
+        is_aligned(p_master)) {
+      GRAD_T g_vec[ILP];
+      FULL_T pm_vec[ILP];
+      MOMENT_T m_vec[ILP];
+      MOMENT_T v_vec[ILP];
+      PARAM_T p_vec[ILP];
+      for (index_t i_start = threadIdx.x; i_start * ILP < chunk_len; i_start += blockDim.x) {
+        load_store(g_vec, g, 0, i_start);
+        load_store(pm_vec, p_master, 0, i_start);
+        load_store(m_vec, m, 0, i_start);
+        load_store(v_vec, v, 0, i_start);
 #pragma unroll
         for (int ii = 0; ii < ILP; ii++) {
-          int i = i_start + threadIdx.x + ii * blockDim.x;
-          if (i < n && i < chunk_size) {
-            g[i] = static_cast<GRAD_T>(r_g[ii]);
+          MATH_T r_g = static_cast<MATH_T>(g_vec[ii]) * inv_scale;
+          if (write_unscaled_grads) {
+            g_vec[ii] = static_cast<GRAD_T>(r_g);
+          }
+          MATH_T r_p = static_cast<MATH_T>(pm_vec[ii]);
+          MATH_T r_m = static_cast<MATH_T>(m_vec[ii]);
+          MATH_T r_v = static_cast<MATH_T>(v_vec[ii]);
+          adam_update(r_g, r_p, r_m, r_v, beta1, beta2, beta1_correction, beta2_correction, epsilon,
+                      lr, mode, decay);
+          p_vec[ii] = static_cast<PARAM_T>(r_p);
+          pm_vec[ii] = static_cast<FULL_T>(r_p);
+          m_vec[ii] = static_cast<MOMENT_T>(r_m);
+          v_vec[ii] = static_cast<MOMENT_T>(r_v);
+        }
+        if (write_unscaled_grads) {
+          load_store(g, g_vec, i_start, 0);
+        }
+        load_store(p, p_vec, i_start, 0);
+        load_store(p_master, pm_vec, i_start, 0);
+        load_store(m, m_vec, i_start, 0);
+        load_store(v, v_vec, i_start, 0);
+      }
+    } else {
+      // see note in multi_tensor_scale_kernel.cu
+      for (index_t i_start = 0; i_start < chunk_len; i_start += blockDim.x * ILP) {
+        MATH_T r_g[ILP];
+        MATH_T r_p[ILP];
+        MATH_T r_m[ILP];
+        MATH_T r_v[ILP];
+#pragma unroll
+        for (int ii = 0; ii < ILP; ii++) {
+          index_t i = i_start + threadIdx.x + ii * blockDim.x;
+          if (i < chunk_len) {
+            r_g[ii] = static_cast<MATH_T>(g[i]) * inv_scale;
+            r_p[ii] = static_cast<MATH_T>(p_master[i]);
+            r_m[ii] = static_cast<MATH_T>(m[i]);
+            r_v[ii] = static_cast<MATH_T>(v[i]);
+          } else {
+            r_g[ii] = MATH_T(0);
+            r_p[ii] = MATH_T(0);
+            r_m[ii] = MATH_T(0);
+            r_v[ii] = MATH_T(0);
           }
         }
-      }
+        if (write_unscaled_grads) {
 #pragma unroll
-      for (int ii = 0; ii < ILP; ii++) {
-        if (mode == ADAM_MODE_0) {  // L2
-          r_g[ii] = r_g[ii] + (decay * r_p[ii]);
-          r_m[ii] = beta1 * r_m[ii] + (1 - beta1) * r_g[ii];
-          r_v[ii] = beta2 * r_v[ii] + (1 - beta2) * r_g[ii] * r_g[ii];
-          MATH_T next_m_unbiased = r_m[ii] / beta1_correction;
-          MATH_T next_v_unbiased = r_v[ii] / beta2_correction;
-          MATH_T denom = sqrtf(next_v_unbiased) + epsilon;
-          MATH_T update = next_m_unbiased / denom;
-          r_p[ii] = r_p[ii] - (lr * update);
-        } else {  // weight decay
-          r_m[ii] = beta1 * r_m[ii] + (1 - beta1) * r_g[ii];
-          r_v[ii] = beta2 * r_v[ii] + (1 - beta2) * r_g[ii] * r_g[ii];
-          MATH_T next_m_unbiased = r_m[ii] / beta1_correction;
-          MATH_T next_v_unbiased = r_v[ii] / beta2_correction;
-          MATH_T denom = sqrtf(next_v_unbiased) + epsilon;
-          MATH_T update = (next_m_unbiased / denom) + (decay * r_p[ii]);
-          r_p[ii] = r_p[ii] - (lr * update);
+          for (int ii = 0; ii < ILP; ii++) {
+            index_t i = i_start + threadIdx.x + ii * blockDim.x;
+            if (i < chunk_len) {
+              g[i] = static_cast<GRAD_T>(r_g[ii]);
+            }
+          }
         }
-      }
 #pragma unroll
-      for (int ii = 0; ii < ILP; ii++) {
-        int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) {
-          p[i] = static_cast<PARAM_T>(r_p[ii]);
-          p_master[i] = static_cast<FULL_T>(r_p[ii]);
-          m[i] = static_cast<MOMENT_T>(r_m[ii]);
-          v[i] = static_cast<MOMENT_T>(r_v[ii]);
+        for (int ii = 0; ii < ILP; ii++) {
+          adam_update(r_g[ii], r_p[ii], r_m[ii], r_v[ii], beta1, beta2, beta1_correction,
+                      beta2_correction, epsilon, lr, mode, decay);
+        }
+#pragma unroll
+        for (int ii = 0; ii < ILP; ii++) {
+          index_t i = i_start + threadIdx.x + ii * blockDim.x;
+          if (i < chunk_len) {
+            p[i] = static_cast<PARAM_T>(r_p[ii]);
+            p_master[i] = static_cast<FULL_T>(r_p[ii]);
+            m[i] = static_cast<MOMENT_T>(r_m[ii]);
+            v[i] = static_cast<MOMENT_T>(r_v[ii]);
+          }
         }
       }
     }
