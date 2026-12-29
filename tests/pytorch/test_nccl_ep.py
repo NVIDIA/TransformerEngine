@@ -346,14 +346,21 @@ def test_moe_overlap_distributed_weight_gating(monkeypatch):
         w = torch.empty(out_f, in_f, dtype=torch.bfloat16)
         w = w.as_subclass(_DistTensor) if dist else w
         return types.SimpleNamespace(
-            weight=w, num_groups=4, out_features=out_f, in_features=in_f,
-            has_bias=False, single_grouped_weight=True,
-            _extra_input_channels=(0,), _get_weight_tensors=lambda: [w],
+            weight=w,
+            num_groups=4,
+            out_features=out_f,
+            in_features=in_f,
+            has_bias=False,
+            single_grouped_weight=True,
+            _extra_input_channels=(0,),
+            _get_weight_tensors=lambda: [w],
         )
 
     dispatch = types.SimpleNamespace(
-        config=cfg, buffer=buf,
-        _extra_output_channels=(0, 1), _extra_output_to_caller=(False, False),
+        config=cfg,
+        buffer=buf,
+        _extra_output_channels=(0, 1),
+        _extra_output_to_caller=(False, False),
     )
     combine = types.SimpleNamespace(config=cfg, buffer=buf)
     act = ScaledSwiGLU(glu_interleave_size=32)
@@ -361,9 +368,7 @@ def test_moe_overlap_distributed_weight_gating(monkeypatch):
 
     fc1 = _fc(2048, 1024, True)
     assert (
-        moe_overlap._window_unsupported_reason(
-            dispatch, fc1, act, _fc(1024, 1024, True), combine
-        )
+        moe_overlap._window_unsupported_reason(dispatch, fc1, act, _fc(1024, 1024, True), combine)
         is None
     )
     reason = moe_overlap._window_unsupported_reason(
@@ -395,8 +400,10 @@ def test_moe_overlap_materialize_distributed_weight_validation(
     if bad_out == "wrong_groups":
         out = [
             GroupedTensor.make_grouped_tensor_from_rowwise_data(
-                num_tensors=1, tensor_shape=(4, 8),
-                rowwise_data=torch.empty(32, dtype=torch.bfloat16), dtype=torch.bfloat16,
+                num_tensors=1,
+                tensor_shape=(4, 8),
+                rowwise_data=torch.empty(32, dtype=torch.bfloat16),
+                dtype=torch.bfloat16,
             )
         ]
     else:

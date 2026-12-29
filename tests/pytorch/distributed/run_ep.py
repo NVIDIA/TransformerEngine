@@ -1932,8 +1932,10 @@ class TestMoeEpSequential(_EpTestCase):
                 full = fc_op.weight.rowwise_data.view(num_gemms, *shape).detach().clone()
                 owned = max(1, num_gemms // 2)
                 shard = GroupedTensor.make_grouped_tensor_from_rowwise_data(
-                    num_tensors=owned, tensor_shape=shape,
-                    rowwise_data=full[:owned].clone().contiguous().view(-1), dtype=full.dtype,
+                    num_tensors=owned,
+                    tensor_shape=shape,
+                    rowwise_data=full[:owned].clone().contiguous().view(-1),
+                    dtype=full.dtype,
                 )
                 p = torch.nn.Parameter(shard)
                 p.__class__ = cls
@@ -1951,11 +1953,15 @@ class TestMoeEpSequential(_EpTestCase):
                     q = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=not bwd, columnwise=bwd)
                     return tex.group_quantize(
                         self._full.view(self._num_gemms * self._shape[0], self._shape[1]),
-                        q, self._num_gemms, None,
+                        q,
+                        self._num_gemms,
+                        None,
                     )
                 return GroupedTensor.make_grouped_tensor_from_rowwise_data(
-                    num_tensors=self._num_gemms, tensor_shape=self._shape,
-                    rowwise_data=self._full.reshape(-1), dtype=self._full.dtype,
+                    num_tensors=self._num_gemms,
+                    tensor_shape=self._shape,
+                    rowwise_data=self._full.reshape(-1),
+                    dtype=self._full.dtype,
                 )
 
             def materialize_group_for_forward(self):
@@ -2005,8 +2011,10 @@ class TestMoeEpSequential(_EpTestCase):
                     for d_fc, r_fc in ((dist_ops[1], ref_ops[1]), (dist_ops[3], ref_ops[3])):
                         r_fc.weight.rowwise_data.copy_(d_fc.weight.rowwise_data)
                         r_fc.weight.main_grad = torch.zeros(
-                            d_fc.num_groups * d_fc.out_features, d_fc.in_features,
-                            dtype=torch.float32, device=self.cfg.device,
+                            d_fc.num_groups * d_fc.out_features,
+                            d_fc.in_features,
+                            dtype=torch.float32,
+                            device=self.cfg.device,
                         )
                         r_fc.weight.grad_added_to_main_grad = False
 
