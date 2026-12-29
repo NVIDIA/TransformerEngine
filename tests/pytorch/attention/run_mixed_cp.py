@@ -94,13 +94,8 @@ def check_gradients(actual, expected):
         assert relative_l2 < 0.008, relative_l2
 
 
-@pytest.mark.parametrize("batch", [1, 2])
-@pytest.mark.parametrize("head_dim", [128, 192])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_output_and_gradients(monkeypatch, batch, head_dim, dtype):
-    module, inputs, gradient, full, full_gradient = make_case(batch, head_dim, dtype)
-    monkeypatch.setenv("NVTE_FUSED_ATTN_CP_USE_FAv4_BWD", "0")
-    baseline = run(module, inputs, gradient)
+def observe_mixed_backward(monkeypatch):
+    """Record mixed dispatch without keeping references to the backward inputs."""
     calls = []
     backward = mixed_cp._backward
 
@@ -109,6 +104,17 @@ def test_output_and_gradients(monkeypatch, batch, head_dim, dtype):
         return backward(*args)
 
     monkeypatch.setattr(mixed_cp, "_backward", observed)
+    return calls
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+@pytest.mark.parametrize("head_dim", [128, 192])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_output_and_gradients(monkeypatch, batch, head_dim, dtype):
+    module, inputs, gradient, full, full_gradient = make_case(batch, head_dim, dtype)
+    monkeypatch.setenv("NVTE_FUSED_ATTN_CP_USE_FAv4_BWD", "0")
+    baseline = run(module, inputs, gradient)
+    calls = observe_mixed_backward(monkeypatch)
     monkeypatch.setenv("NVTE_FUSED_ATTN_CP_USE_FAv4_BWD", "1")
     actual = run(module, inputs, gradient)
     assert len(calls) == 1
@@ -151,7 +157,8 @@ def gather_reference(tensor, *, owner_shift=0):
 
 @pytest.mark.parametrize("index64", [False, True])
 @pytest.mark.parametrize("batch,head_dim", [(1, 128), (2, 192)])
-def test_exchange_bits(monkeypatch, batch, head_dim, index64):
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_exchange_bits(monkeypatch, batch, head_dim, dtype, index64):
     if index64:
         # Exercise both wide-index kernels with the same small reference tensors.
         def run_wide(run, *args, **kwargs):
@@ -160,12 +167,20 @@ def test_exchange_bits(monkeypatch, batch, head_dim, index64):
         for kernel in (mixed_cp._pack_cp_tensors, mixed_cp._unpack_cp_tensors):
             monkeypatch.setattr(kernel, "run", partial(run_wide, kernel.run))
 
+    sizes = []
+    exchange = dist.all_to_all_single
+
+    def observed(output, tensor, **kwargs):
+        sizes.append(tensor.nbytes)
+        return exchange(output, tensor, **kwargs)
+
+    monkeypatch.setattr(dist, "all_to_all_single", observed)
     torch.manual_seed(78 + dist.get_rank())
     sequence, heads = 128, 16
     tensors = [
         torch.randint(
             -32768, 32767, (sequence * 2, batch, heads, width), device="cuda", dtype=torch.int16
-        )[::2].view(torch.bfloat16)
+        )[::2].view(dtype)
         for width in (head_dim, head_dim, 128, 128, 128)
     ]
     bits = torch.randint(
@@ -175,6 +190,7 @@ def test_exchange_bits(monkeypatch, batch, head_dim, index64):
         [0, -(2**31), 0x7F800000, 0x7FC12345], device="cuda", dtype=torch.int32
     )
     actual = mixed_cp._to_heads(*tensors, bits.view(torch.float32), GROUP)
+    assert sizes == [sum(t.nbytes for t in tensors) + bits.nbytes]
     for value, tensor, shift in zip(actual[:5], tensors, (0, 1, 1, 0, 0), strict=True):
         expected = gather_reference(tensor.view(torch.int16), owner_shift=shift)
         torch.testing.assert_close(value.view(torch.int16), expected, rtol=0, atol=0)
@@ -183,6 +199,7 @@ def test_exchange_bits(monkeypatch, batch, head_dim, index64):
         actual[5].view(torch.int32), expected_lse.squeeze(-1).permute(1, 2, 0), rtol=0, atol=0
     )
     returned = mixed_cp._to_sequence(*actual[:3], GROUP)
+    assert len(sizes) == 2 and sizes[1] == sum(t.nbytes for t in actual[:3])
     for value, tensor in zip(returned, actual[:3], strict=True):
         parts = gather_bits(tensor)
         expected = local_slice(torch.cat(parts, dim=2))
@@ -209,6 +226,14 @@ def test_exchange_large_stride():
     actual = mixed_cp._to_heads(*tensors, lse, GROUP)
     expected = gather_reference(query.view(torch.int16))
     torch.testing.assert_close(actual[0].view(torch.int16), expected, rtol=0, atol=0)
+
+    # Reuse the same allocation to exercise wide source offsets on the reverse selection.
+    local_bits = query.view(torch.int16).contiguous()
+    stride = (query.size(0) - 1) * query.stride(0) // actual[0].size(0)
+    wide = query.as_strided(actual[0].shape, (stride, *actual[0].stride()[1:]))
+    wide.view(torch.int16).copy_(expected)
+    returned = mixed_cp._to_sequence(wide, actual[1], actual[2], GROUP)
+    torch.testing.assert_close(returned[0].view(torch.int16), local_bits, rtol=0, atol=0)
 
 
 def test_exchange_compiles_once():
@@ -247,10 +272,12 @@ def test_changed_input_graph_replay(monkeypatch, batch):
     for tensor in inputs:
         tensor.grad = None
     dist.barrier(group=GROUP)
+    calls = observe_mixed_backward(monkeypatch)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         output = module(*inputs)
         output.backward(gradient)
+    assert len(calls) == 1
     for factor in (0.9, 1.1):
         with torch.no_grad():
             for tensor in inputs:

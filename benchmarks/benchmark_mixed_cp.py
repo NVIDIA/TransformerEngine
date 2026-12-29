@@ -11,12 +11,28 @@ import os
 from pathlib import Path
 import statistics
 import time
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
 
 from transformer_engine.pytorch.attention import DotProductAttention
-from transformer_engine.pytorch.attention.dot_product_attention.mixed_cp import _is_supported
+from transformer_engine.pytorch.attention.dot_product_attention import (
+    backends,
+    context_parallel,
+    mixed_cp,
+)
+
+
+def count_calls(function):
+    """Check graph dispatch without retaining tensor arguments during capture."""
+
+    def observed(*args, **kwargs):
+        observed.calls += 1
+        return function(*args, **kwargs)
+
+    observed.calls = 0
+    return observed
 
 
 def main():
@@ -41,7 +57,7 @@ def main():
             for width in (192, 192, 128)
         ]
         gradient = torch.randn(sequence, args.batch, 32 * 128, device="cuda", dtype=torch.bfloat16)
-        if not _is_supported(*inputs, cp_size):
+        if not mixed_cp._is_supported(*inputs, cp_size):
             raise ValueError("This configuration cannot exercise mixed CP backward")
         module = (
             DotProductAttention(
@@ -90,9 +106,20 @@ def main():
             before = torch.cuda.memory_allocated()
             torch.cuda.reset_peak_memory_stats()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            forward = count_calls(context_parallel.cp_p2p_fwd_fused_attn)
+            backward = count_calls(backends._flash_attn_bwd_v4)
+            with (
+                patch.object(context_parallel, "cp_p2p_fwd_fused_attn", forward),
+                patch.object(backends, "_flash_attn_bwd_v4", backward),
+                torch.cuda.graph(graph),
+            ):
                 output = module(*inputs)
                 output.backward(gradient)
+            if not forward.calls or backward.calls != int(variant == "mixed"):
+                raise RuntimeError(
+                    f"Unexpected {variant} dispatch on rank {dist.get_rank()}:"
+                    f" {forward.calls} fused P2P forward calls, {backward.calls} FA4 backward calls"
+                )
             for _ in range(10):
                 graph.replay()
             torch.cuda.synchronize()
@@ -109,7 +136,15 @@ def main():
                 ranks, dict(samples_ms=samples, capture_incremental_peak_bytes=peak)
             )
             maxima = [max(rank["samples_ms"][i] for rank in ranks) for i in range(50)]
-            records.append(dict(variant=variant, median_ms=statistics.median(maxima), ranks=ranks))
+            records.append(
+                dict(
+                    variant=variant,
+                    fused_forward_calls=forward.calls,
+                    fa4_backward_calls=backward.calls,
+                    median_ms=statistics.median(maxima),
+                    ranks=ranks,
+                )
+            )
             graph.reset()
             del graph, output
             for tensor in inputs:
