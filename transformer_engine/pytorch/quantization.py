@@ -640,8 +640,9 @@ class FP8GlobalStateManager:
         qstate = cls.quantization_state
         for forward in (True, False):
             fp8_meta_tensor_key = cls.get_meta_tensor_key(forward=forward)
-            if fp8_meta_tensor_key not in fp8_meta:
-                # Handles non-parameter FP8 modules, e.g. DPA.
+            if not _has_delayed_scaling_buffers(fp8_meta, fp8_meta_tensor_key):
+                # Handles non-parameter FP8 modules, e.g. DPA, and custom
+                # recipes that use delayed scaling in only one direction.
                 continue
 
             state = fp8_meta[fp8_meta_tensor_key]
@@ -889,7 +890,7 @@ class FP8GlobalStateManager:
         """
 
         # delayed scaling only function, noop for any other recipe
-        if not _has_delayed_scaling_state(fp8_meta):
+        if not _has_delayed_scaling_buffers(fp8_meta, "scaling_fwd"):
             return
 
         buffer_position_key = "global_fp8_buffer_pos_fwd_recompute"
@@ -916,7 +917,7 @@ class FP8GlobalStateManager:
         1 forward for indentical numerical outputs.
         """
         # delayed scaling only function, noop for any other recipe
-        if not _has_delayed_scaling_state(fp8_meta):
+        if not _has_delayed_scaling_buffers(fp8_meta, "scaling_fwd"):
             return
 
         # Store updated amaxes and scales from phase 1 post forward.
@@ -937,7 +938,7 @@ class FP8GlobalStateManager:
     def restore_fp8_meta_tensors(fp8_meta: Dict[str, Any]) -> None:
         """Restore latest scaling factors and amaxes after recompute forward run."""
         # delayed scaling only function, noop for any other recipe
-        if not _has_delayed_scaling_state(fp8_meta):
+        if not _has_delayed_scaling_buffers(fp8_meta, "scaling_fwd"):
             return
 
         fp8_meta["scaling_fwd"].amax_history.copy_(fp8_meta["updated_amax_history_fwd"])
@@ -1962,10 +1963,21 @@ def _has_delayed_scaling_state(fp8_meta: Dict[str, Any]) -> bool:
         return True
     if fp8_meta["recipe"].custom():
         for key in ("scaling_fwd", "scaling_bwd"):
-            state = fp8_meta.get(key)
-            if isinstance(state, CustomRecipeState) and state._has_delayed_scaling:
+            if _has_delayed_scaling_buffers(fp8_meta, key):
                 return True
     return False
+
+
+def _has_delayed_scaling_buffers(fp8_meta: Dict[str, Any], key: str) -> bool:
+    """Check if ``fp8_meta[key]`` owns delayed scaling ``scale`` / ``amax_history`` buffers.
+
+    A ``CustomRecipe`` may request delayed scaling for only some slots, so one
+    direction can carry delayed scaling state while the other does not.
+    """
+    state = fp8_meta.get(key)
+    if isinstance(state, DelayedScalingRecipeState):
+        return True
+    return isinstance(state, CustomRecipeState) and state._has_delayed_scaling
 
 
 class CustomRecipeState(RecipeState):

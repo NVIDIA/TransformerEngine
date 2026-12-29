@@ -40,6 +40,7 @@ from ..quantization import (
     FP8GlobalStateManager,
     QuantizerRole,
     RecipeState,
+    _has_delayed_scaling_buffers,
     _has_delayed_scaling_state,
 )
 from ..distributed import (
@@ -1593,9 +1594,10 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         # Copy tensors to CPU and store
         state = {}
         state["recipe"] = recipe
-        if _has_delayed_scaling_state(self.fp8_meta):
+        if _has_delayed_scaling_buffers(self.fp8_meta, "scaling_fwd"):
             state["scale_fwd"] = to_cpu(self.fp8_meta["scaling_fwd"].scale)
             state["amax_history_fwd"] = to_cpu(self.fp8_meta["scaling_fwd"].amax_history)
+        if _has_delayed_scaling_buffers(self.fp8_meta, "scaling_bwd"):
             state["scale_bwd"] = to_cpu(self.fp8_meta["scaling_bwd"].scale)
             state["amax_history_bwd"] = to_cpu(self.fp8_meta["scaling_bwd"].amax_history)
 
@@ -1670,9 +1672,10 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
             dst.copy_(src, non_blocking=True)
 
         # Load tensors
-        if _has_delayed_scaling_state(self.fp8_meta):
+        if "scale_fwd" in state and _has_delayed_scaling_buffers(self.fp8_meta, "scaling_fwd"):
             copy_tensor(state["scale_fwd"], self.fp8_meta["scaling_fwd"].scale)
             copy_tensor(state["amax_history_fwd"], self.fp8_meta["scaling_fwd"].amax_history)
+        if "scale_bwd" in state and _has_delayed_scaling_buffers(self.fp8_meta, "scaling_bwd"):
             copy_tensor(state["scale_bwd"], self.fp8_meta["scaling_bwd"].scale)
             copy_tensor(state["amax_history_bwd"], self.fp8_meta["scaling_bwd"].amax_history)
         torch.cuda.synchronize()
