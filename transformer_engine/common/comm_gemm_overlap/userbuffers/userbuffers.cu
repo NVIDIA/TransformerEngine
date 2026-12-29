@@ -2537,7 +2537,7 @@ void userbuffers_recv(const int srchandler, const size_t srcoffset, const int ds
     kuserbuffers_pushrecv<<<1, 1, 0, stream>>>(
         comm->myrank, peer, comm->nvrank, peerlocal,
         &comm->recv_id[peer * NVTE_MAX_REGIONS + dsthandler], reinterpret_cast<int *>(flagptr),
-        signalonly || comm->sms, comm->ub_timeout,
+        signalonly ? 1 : comm->sms, comm->ub_timeout,
         reinterpret_cast<int *>(0 ?  // temporary disable
                                     GET_RECV_PTR_BY_INDEX(peer, comm, dsthandler, 1)
                                   : nullptr),
