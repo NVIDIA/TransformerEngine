@@ -1,12 +1,13 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
-"""Multi-process PyTorch EP tests, launched via torchrun (one process per GPU)."""
+"""PyTorch EP worker for torchrun, taking a private result directory and case names."""
 
 from contextlib import nullcontext
 from dataclasses import replace
 import itertools
 import os
+from pathlib import Path
 import sys
 import unittest
 from unittest import mock
@@ -15,6 +16,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from ep_session import run_cases, worker_main
 from ep_reference import BlockScaledTensor, MoeEpReference, MoeFormat, quantize_blockwise
 import transformer_engine.pytorch as te
 from transformer_engine.pytorch import ops as te_ops
@@ -31,7 +33,7 @@ from transformer_engine.pytorch.ep import (
     ep_dispatch,
     ep_combine,
     symm_mem_alloc,
-    release_symm_mem_pool,
+    is_ep_bootstrapped,
     is_symm_backed,
     _ep_combine_raw,
     _ep_dispatch_raw,
@@ -39,57 +41,58 @@ from transformer_engine.pytorch.ep import (
 from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Tensor
 import transformer_engine_torch as tex
 
-ZERO_COPY = os.environ.get("NVTE_EP_ZERO_COPY", "0") == "1"
-EAGER = os.environ.get("NVTE_EP_EAGER", "0") == "1"
-OVERFLOW = os.environ.get("NVTE_EP_OVERFLOW", "0") == "1"
-# Deterministic routing-weight gradient reduction, set at ep_bootstrap.
-DETERMINISTIC = os.environ.get("NVTE_EP_DETERMINISTIC", "0") == "1"
-# Fused prepare+dispatch (caller-supplied recv buffers) is opt-in on the C++ side; the tests
-# that exercise it only run when the same env var is set so they match the active dispatch path.
-FUSED_COUNT = os.environ.get("NVTE_EP_FUSED_PREPARE_DISPATCH", "0") == "1"
-# Overlapped MoE ops (ep_gemm.h): only the tests marked _overlap_test run, with NVTE_EP_MXFP8_PASS.
-OVERLAP = os.environ.get("NVTE_EP_OVERLAP", "0") == "1"
-if not OVERLAP:
-    # The other passes keep the MoE ops unfused, which the fuser rejects while the overlap is on.
-    os.environ.pop("NVTE_MOE_OVERLAP", None)
 # Per-expert alignment of the overlap tests: the overlap GEMMs take 256 only.
 OVERLAP_ALIGNMENT = 256
-
-
-# SM 10.7 has no BF16 grouped MLP fusion, so there the BF16 unfused ops never fuse into it.
-UNFUSED_BF16_MLP_REFERENCE = torch.cuda.is_available() and torch.cuda.get_device_capability() == (
-    10,
-    7,
-)
-
-# High-precision dtype pass: exercises fp16/fp32 payloads (in addition to bf16). The EP group is
-# bootstrapped with the widest dtype so every payload fits the staging buffers.
-DTYPE_PASS = os.environ.get("NVTE_EP_DTYPE_PASS", "0") == "1"
 _DTYPE_BY_NAME = {
     "bfloat16": torch.bfloat16,
     "float16": torch.float16,
     "float32": torch.float32,
 }
-MAX_TOKEN_DTYPE = _DTYPE_BY_NAME[os.environ.get("NVTE_EP_MAX_TOKEN_DTYPE", "bfloat16")]
-
 NUM_LOCAL_EXPERTS = 2
-# MXFP8 dispatch needs HIDDEN_DIM % 512 == 0 and TOKENS_PER_RANK % 32 == 0. Defaults
-# satisfy both so the MXFP8 tests run by default; override via NVTE_EP_HIDDEN_DIM /
-# NVTE_EP_TOKENS_PER_RANK.
-HIDDEN_DIM = int(os.environ.get("NVTE_EP_HIDDEN_DIM", "512"))
 TOP_K = 2
-TOKENS_PER_RANK = int(os.environ.get("NVTE_EP_TOKENS_PER_RANK", "32"))
 OVERLAP_COMM_SMS = 16  # SMs the dispatch keeps; the overlapped GEMM runs on the rest
-# SMs of the forward dispatch, forward combine, backward dispatch and backward combine
-# (NVTE_EP_COMM_SMS=12,20,24,16); 0 inherits as ep_bootstrap documents.
-COMM_SMS = tuple(int(sms) for sms in os.environ.get("NVTE_EP_COMM_SMS", "0,0,0,0").split(","))
+TOKENS_PER_RANK = int(os.environ.get("NVTE_EP_TOKENS_PER_RANK", "32"))
 RESERVED_SMS = int(os.environ.get("NVTE_EP_RESERVED_SMS", "0"))
-if len(COMM_SMS) != 4:
-    raise ValueError(f"NVTE_EP_COMM_SMS needs 4 comma-separated counts, got {COMM_SMS}")
-# Hidden columns per combine flag of the overlapped ops (NVTE_EP_OVERLAP_CONFIG); 0 is automatic.
-COMBINE_CHUNK_HIDDEN = int(os.environ.get("NVTE_EP_OVERLAP_CONFIG", "0"))
-# NCCL EP SM-count variable set at ep_bootstrap, which the overlapped ops reject.
-DISPATCH_SMS_ENV = os.environ.get("NCCL_EP_DISPATCH_SMS")
+
+
+def _configure():
+    """Bind this pass after selecting the local device."""
+    global ZERO_COPY, EAGER, OVERFLOW, DETERMINISTIC, FUSED_COUNT, OVERLAP, MXFP8_PASS
+    global DTYPE_PASS, MAX_TOKEN_DTYPE, HIDDEN_DIM, COMM_SMS, COMBINE_CHUNK_HIDDEN
+    global DISPATCH_SMS_ENV, UNFUSED_BF16_MLP_REFERENCE
+    ZERO_COPY = os.environ.get("NVTE_EP_ZERO_COPY", "0") == "1"
+    EAGER = os.environ.get("NVTE_EP_EAGER", "0") == "1"
+    OVERFLOW = os.environ.get("NVTE_EP_OVERFLOW", "0") == "1"
+    # Deterministic routing-weight gradient reduction, set at ep_bootstrap.
+    DETERMINISTIC = os.environ.get("NVTE_EP_DETERMINISTIC", "0") == "1"
+    # Fused prepare+dispatch (caller-supplied recv buffers) is opt-in on the C++ side; the tests
+    # that exercise it only run when the same env var is set so they match the active dispatch path.
+    FUSED_COUNT = os.environ.get("NVTE_EP_FUSED_PREPARE_DISPATCH", "0") == "1"
+    # Overlapped MoE ops (ep_gemm.h): only the tests marked _overlap_test run, with NVTE_EP_MXFP8_PASS.
+    OVERLAP = os.environ.get("NVTE_EP_OVERLAP", "0") == "1"
+    # SM 10.7 has no BF16 grouped MLP fusion, so there the BF16 unfused ops never fuse into it.
+    UNFUSED_BF16_MLP_REFERENCE = torch.cuda.get_device_capability() == (10, 7)
+
+    # High-precision dtype pass: exercises fp16/fp32 payloads (in addition to bf16). The EP group is
+    # bootstrapped with the widest dtype so every payload fits the staging buffers.
+    DTYPE_PASS = os.environ.get("NVTE_EP_DTYPE_PASS", "0") == "1"
+    MAX_TOKEN_DTYPE = _DTYPE_BY_NAME[os.environ.get("NVTE_EP_MAX_TOKEN_DTYPE", "bfloat16")]
+
+    # MXFP8 dispatch needs HIDDEN_DIM % 512 == 0 and TOKENS_PER_RANK % 32 == 0. Defaults
+    # satisfy both so the MXFP8 tests run by default; override via NVTE_EP_HIDDEN_DIM /
+    # NVTE_EP_TOKENS_PER_RANK.
+    HIDDEN_DIM = int(os.environ.get("NVTE_EP_HIDDEN_DIM", "512"))
+    # SMs of the forward dispatch, forward combine, backward dispatch and backward combine
+    # (NVTE_EP_COMM_SMS=12,20,24,16); 0 inherits as ep_bootstrap documents.
+    COMM_SMS = tuple(int(sms) for sms in os.environ.get("NVTE_EP_COMM_SMS", "0,0,0,0").split(","))
+    if len(COMM_SMS) != 4:
+        raise ValueError(f"NVTE_EP_COMM_SMS needs 4 comma-separated counts, got {COMM_SMS}")
+    # Hidden columns per combine flag of the overlapped ops (NVTE_EP_OVERLAP_CONFIG); 0 is automatic.
+    COMBINE_CHUNK_HIDDEN = int(os.environ.get("NVTE_EP_OVERLAP_CONFIG", "0"))
+    # NCCL EP SM-count variable set at ep_bootstrap, which the overlapped ops reject.
+    DISPATCH_SMS_ENV = os.environ.get("NCCL_EP_DISPATCH_SMS")
+
+    MXFP8_PASS = os.environ.get("NVTE_EP_MXFP8_PASS", "0") == "1"
 
 
 def _zero_copy_test_include(fn):
@@ -116,12 +119,7 @@ def _highprec_test(fn):
     return fn
 
 
-# Grouped MLP fusion needs a per-expert alignment of 256, but the EP backend caches a single
-# alignment per process, so alignment=256 tests cannot share a process with the alignment=0 tests.
-# They run in a dedicated pass (NVTE_EP_MXFP8_PASS=1) instead.
-MXFP8_PASS = os.environ.get("NVTE_EP_MXFP8_PASS", "0") == "1"
-
-
+# Grouped MLP fusion needs per-expert alignment of 256 and runs in the dedicated MXFP8 passes.
 def _mxfp8_align_test(fn):
     """Mark a test that dispatches with alignment=256; runs only in the MXFP8 pass."""
     fn._mxfp8_align_test = True
@@ -298,8 +296,16 @@ class _EpTestCase(unittest.TestCase):
 
     cfg: _Cfg
     ep_group: dist.ProcessGroup
-    # Why this pass's EP group could not be created, if so; every test class then skips.
+    # An ep_bootstrap skip reason also stops reuse of the EP group.
     bootstrap_skip = None
+    bootstrap = "none"
+
+    @staticmethod
+    def clear():
+        if hasattr(_EpTestCase, "cfg"):
+            del _EpTestCase.cfg
+        _EpTestCase.bootstrap_skip = None
+        _EpTestCase.bootstrap = "none"
 
     @classmethod
     def setUpClass(cls):
@@ -307,11 +313,12 @@ class _EpTestCase(unittest.TestCase):
         if hasattr(_EpTestCase, "cfg"):
             if _EpTestCase.bootstrap_skip:
                 raise unittest.SkipTest(_EpTestCase.bootstrap_skip)
+            if cls.bootstrap != "complete":
+                raise RuntimeError("EP bootstrap did not complete")
             return
         if _device_sm() < 90:
             raise unittest.SkipTest(f"NCCL EP requires SM>=90 (got SM{_device_sm()})")
         _EpTestCase.cfg = _make_cfg()
-        _EpTestCase.ep_group = _build_ep_group()
         # max_num_sms and sm_config are mutually exclusive: pass explicit per-call budgets when
         # NVTE_EP_COMM_SMS is set, else the single max_num_sms cap for the overlap.
         sm_config = (
@@ -321,6 +328,7 @@ class _EpTestCase(unittest.TestCase):
         )
         if sm_config is not None:
             sm_config.reserved_sms = RESERVED_SMS
+        _EpTestCase.bootstrap = "attempted"
         try:
             ep_bootstrap(
                 cls.ep_group,
@@ -343,6 +351,7 @@ class _EpTestCase(unittest.TestCase):
                 raise
             _EpTestCase.bootstrap_skip = "NCCL EP has no backward SM budgets"
             raise unittest.SkipTest(_EpTestCase.bootstrap_skip) from err
+        _EpTestCase.bootstrap = "complete"
         # An overlap pass must actually run the fused ops; if the environment cannot, fail loudly
         # here rather than let every fused test skip and the pass pass with no coverage.
         if OVERLAP:
@@ -362,8 +371,7 @@ class _EpTestCase(unittest.TestCase):
             self.skipTest("only high-precision dtype tests run in the dtype pass")
         if not DTYPE_PASS and is_highprec:
             self.skipTest("high-precision dtype tests run in the dedicated dtype pass")
-        # alignment=256 MXFP8 tests run only in the dedicated MXFP8 pass; everything else skips
-        # there (and the MXFP8 tests skip outside it) since the backend pins one alignment/process.
+        # The dedicated MXFP8 pass exercises alignment=256 tests.
         is_mxfp8_align = getattr(getattr(self, self._testMethodName), "_mxfp8_align_test", False)
         is_overlap = getattr(getattr(self, self._testMethodName), "_overlap_test", False)
         if OVERLAP != is_overlap:
@@ -1823,12 +1831,14 @@ class TestMoeEpSequential(_EpTestCase):
             )
 
     def _moe_ops(
-        self, config, buffer, accumulate_into_main_grad=False, *, ffn=HIDDEN_DIM,
+        self, config, buffer, accumulate_into_main_grad=False, *, ffn=None,
         glu_interleave_size=32, **linear_kwargs
     ):  # fmt: skip
         """MoeDispatch, GroupedLinear, ScaledSwiGLU, GroupedLinear and MoeCombine over ``buffer``,
         with the routing channels connected and fixed weights (BF16 unless ``linear_kwargs``
         change the GroupedLinear settings)."""
+        if ffn is None:
+            ffn = HIDDEN_DIM
         device = self.cfg.device
         gen = torch.Generator(device=device).manual_seed(5)
         linear_kwargs = {
@@ -1931,9 +1941,11 @@ class TestMoeEpSequential(_EpTestCase):
 
     def _check_moe_overlap_op(
         self, recipe, quantized_weights=False, main_grad=None, overwrite=False, input_grad=True,
-        params_to_bf16=False, ffn=HIDDEN_DIM, frozen=(), glu_interleave_size=32, bitwise=False,
+        params_to_bf16=False, ffn=None, frozen=(), glu_interleave_size=32, bitwise=False,
         routing_rank3=False,
     ):  # fmt: skip
+        if ffn is None:
+            ffn = HIDDEN_DIM
         device = self.cfg.device
         config = self._overlap_config(recipe)
         if recipe is not None and not te_ops.fused.GroupedMLP_CuTeGEMMGLU.is_supported():
@@ -2091,12 +2103,12 @@ class TestMoeEpSequential(_EpTestCase):
     def _param_grads(model):
         return [None if p.grad is None else p.grad.clone() for p in model.parameters()]
 
-    def _assert_moe_close(
-        self, got, ref, in_norm=UNFUSED_BF16_MLP_REFERENCE, outputs_in_norm=True, rtol=2e-2
-    ):
+    def _assert_moe_close(self, got, ref, in_norm=None, outputs_in_norm=True, rtol=2e-2):
         """Fused and unfused MoE results, nested in lists, agree within ``rtol``; with in_norm the
         grouped weight gradients in norm, and with outputs_in_norm as well the outputs and input
         gradients."""
+        if in_norm is None:
+            in_norm = UNFUSED_BF16_MLP_REFERENCE
         if isinstance(ref, (list, tuple)):
             self.assertEqual(len(got), len(ref))
             for g, r in zip(got, ref):
@@ -2646,9 +2658,9 @@ class TestMoeEpSequential(_EpTestCase):
     # Autograd
 
 
-def _init_distributed():
-    dist.init_process_group(backend="nccl")
+def _main():
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    dist.init_process_group(backend="nccl")
     try:
         from torch.distributed import _symmetric_memory as _symm_mem
 
@@ -2656,24 +2668,22 @@ def _init_distributed():
     except (ImportError, RuntimeError):
         pass
 
+    _EpTestCase.ep_group = _build_ep_group()
+    clean = run_cases(
+        Path(sys.argv[1]),
+        sys.argv[2:],
+        (TestEP, TestMoeEpSequential),
+        _EpTestCase,
+        _configure,
+        ep_finalize,
+        is_ep_bootstrapped,
+        cuda=True,
+    )
+    if clean:
+        dist.destroy_process_group(_EpTestCase.ep_group)
+        dist.destroy_process_group()
+    return clean
+
 
 if __name__ == "__main__":
-    _init_distributed()
-    loader = unittest.TestLoader()
-    name_filter = os.environ.get("NVTE_EP_TEST_FILTER")
-    if name_filter:
-        loader.testMethodPrefix = name_filter
-    suite = unittest.TestSuite(
-        (
-            loader.loadTestsFromTestCase(TestEP),
-            loader.loadTestsFromTestCase(TestMoeEpSequential),
-        )
-    )
-    runner = unittest.TextTestRunner(stream=sys.stdout, verbosity=2)
-    result = runner.run(suite)
-    dist.barrier()
-    ep_finalize()
-    # Deregister symm-mem windows while the comm is still valid.
-    release_symm_mem_pool()
-    dist.destroy_process_group()
-    sys.exit(0 if result.wasSuccessful() else 1)
+    worker_main(_main)
