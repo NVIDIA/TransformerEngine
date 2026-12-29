@@ -702,7 +702,7 @@ def get_cpu_offload_context(
                   Number of layers in the model that will be used under this context.
     offload_activations : bool, default = `True`
                          When set to `True`, offloads the activations for the TE layer.
-    offload_weights : bool, default = `True`
+    offload_weights : bool, default = `False`
                      When set to `True`, offloads the weights for the TE layer.
     double_buffering : bool, default = `False`
                       When set to `True`, uses double buffering for offloading.
