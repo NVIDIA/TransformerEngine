@@ -558,7 +558,7 @@ class FusedMoEAuxLossFwdPrimitive(BasePrimitive):
         del result_infos
         aux_loss_sharding = NamedSharding(mesh, PartitionSpec())
         const_buf_sharding = NamedSharding(mesh, PartitionSpec(None))
-        out_shardings = [aux_loss_sharding, const_buf_sharding]
+        out_shardings = (aux_loss_sharding, const_buf_sharding)
         arg_shardings = (arg_infos[0].sharding, arg_infos[1].sharding)
 
         def sharded_impl(probs, tokens_per_expert):

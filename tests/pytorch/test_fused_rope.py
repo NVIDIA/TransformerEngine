@@ -670,3 +670,77 @@ def test_mla_rope_kv(monkeypatch):
     ref_grads = torch.autograd.grad((ref_key, ref_value), (ref_kv, ref_pos), gradients)
     for actual, expected in zip((key, value, *actual_grads), (ref_key, ref_value, *ref_grads)):
         torch.testing.assert_close(actual, expected, atol=0.03125, rtol=0.02)
+
+
+@pytest.mark.parametrize(
+    "tensor_format, strided",
+    [
+        ("sbhd", "freqs"),
+        ("sbhd", "start_positions"),
+        ("bshd", "freqs"),
+        ("bshd", "start_positions"),
+        ("thd", "freqs"),
+        ("thd", "start_positions"),
+        ("thd", "cu_seqlens"),
+    ],
+)
+def test_fused_rope_non_contiguous_aux_inputs(tensor_format: str, strided: str) -> None:
+    """Fused RoPE gives identical results whether freqs, start_positions or
+    cu_seqlens is strided or contiguous."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(0)
+    seq_length, batch_size, head_num, hidden_size = 16, 2, 4, 64
+    max_s, rotary_dim = 32, 32  # partial RoPE (d2 < d)
+
+    if tensor_format == "sbhd":
+        shape = (seq_length, batch_size, head_num, hidden_size)
+    elif tensor_format == "bshd":
+        shape = (batch_size, seq_length, head_num, hidden_size)
+    else:  # thd: two packed sequences of 7 and 9 tokens
+        shape = (seq_length, head_num, hidden_size)
+    t = torch.randn(shape, dtype=torch.bfloat16, device=device)
+    grad_out = torch.randn_like(t)
+
+    # Contiguous inputs.
+    freqs = RotaryPositionEmbedding(hidden_size, 0.5)(max_s).to(device)  # [32, 1, 1, 32] fp32
+    start_positions = torch.tensor([1, 3], dtype=torch.int32, device=device)
+    cu_seqlens = (
+        torch.tensor([0, 7, 16], dtype=torch.int32, device=device)
+        if tensor_format == "thd"
+        else None
+    )
+
+    # Strided views with the same logical values. Without the fix, each is read flat into
+    # values that are still in bounds but wrong, so the test fails cleanly.
+    if strided == "freqs":
+        holder = torch.randn((max_s, 1, 1, hidden_size), dtype=torch.float32, device=device)
+        holder[..., :rotary_dim] = freqs
+        strided_value = holder[..., :rotary_dim]  # read flat: rows mixed with filler
+    elif strided == "start_positions":
+        strided_value = torch.tensor([[1, 11], [3, 13]], dtype=torch.int32, device=device)[
+            :, 0
+        ]  # logical [1, 3]; read flat: [1, 11]
+    else:
+        strided_value = torch.tensor([[0, 0], [7, 4], [16, 16]], dtype=torch.int32, device=device)[
+            :, 0
+        ]  # logical [0, 7, 16]; read flat: [0, 0, 7]
+    assert not strided_value.is_contiguous()
+
+    contiguous_inputs = dict(
+        freqs=freqs,
+        start_positions=start_positions,
+        cu_seqlens=cu_seqlens,
+    )
+    strided_inputs = {**contiguous_inputs, strided: strided_value}
+    torch.testing.assert_close(strided_value, contiguous_inputs[strided], rtol=0, atol=0)
+
+    def run(inputs):
+        x = t.detach().clone().requires_grad_(True)
+        out = apply_rotary_pos_emb(x, tensor_format=tensor_format, fused=True, **inputs)
+        out.backward(grad_out)
+        return out, x.grad
+
+    out_ref, grad_ref = run(contiguous_inputs)
+    out, grad = run(strided_inputs)
+    torch.testing.assert_close(out, out_ref, rtol=0, atol=0)
+    torch.testing.assert_close(grad, grad_ref, rtol=0, atol=0)

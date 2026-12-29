@@ -33,7 +33,7 @@ from ..tensor.storage.mxfp4_tensor_storage import MXFP4TensorStorage
 from ..tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
 from ..tensor.storage.nvfp4_tensor_storage import NVFP4TensorStorage
 from ..tensor.utils import is_custom
-from ..custom_recipes.gemm import custom_gemm
+from ..custom_recipes.gemm import custom_gemm, custom_grouped_gemm
 from ...debug.pytorch.debug_quantization import DebugQuantizedTensor, DebugQuantizer
 
 __all__ = [
@@ -48,34 +48,34 @@ __all__ = [
 _NUM_MAX_UB_STREAMS = 3
 
 
-def get_cublas_workspace_size_bytes() -> None:
-    """Return 32 MiB if using hopper, 4 MiB for all other architectures."""
-    if torch.cuda.get_device_properties(torch.cuda.current_device()).major >= 9:
+@functools.lru_cache(maxsize=None)
+def _get_cublas_workspace_size_bytes_for_device(device: int) -> int:
+    """Cached per-device workspace size; the device properties are fixed per process."""
+    if torch.cuda.get_device_properties(device).major >= 9:
         # 32 MiB for NVFP4 GEMM, plus additional 1024 B for alignment and misc scales
         return 32 * 1024 * 1024 + 1024
     return 4_194_304
 
 
-@functools.lru_cache(maxsize=None)
+def get_cublas_workspace_size_bytes() -> int:
+    """Return 32 MiB if using hopper, 4 MiB for all other architectures."""
+    return _get_cublas_workspace_size_bytes_for_device(torch.cuda.current_device())
+
+
 def get_cublas_workspace(device: int, ub: bool, grouped_gemm: bool) -> torch.Tensor:
-    """Returns workspace for cublas GEMM."""
+    """Returns workspace for cuBLAS GEMM."""
     assert not (ub and grouped_gemm), "UB is unsupported for grouped GEMM."
 
+    size = get_cublas_workspace_size_bytes()
     if ub:
-        return torch.empty(
-            get_cublas_workspace_size_bytes() * _NUM_MAX_UB_STREAMS,
-            dtype=torch.uint8,
-            device=device,
-        )
+        return torch.empty(size * _NUM_MAX_UB_STREAMS, dtype=torch.uint8, device=device)
     if grouped_gemm:
-        _multi_stream_cublas_workspace = []
-        for _ in range(tex.get_num_cublas_streams()):
-            _multi_stream_cublas_workspace.append(
-                torch.empty(get_cublas_workspace_size_bytes(), dtype=torch.uint8, device=device)
-            )
-        return _multi_stream_cublas_workspace
+        return [
+            torch.empty(size, dtype=torch.uint8, device=device)
+            for _ in range(tex.get_num_cublas_streams())
+        ]
 
-    return torch.empty(get_cublas_workspace_size_bytes(), dtype=torch.uint8, device=device)
+    return torch.empty(size, dtype=torch.uint8, device=device)
 
 
 def validate_gemm_scale(scale: Optional[float], required: bool) -> float:
@@ -242,10 +242,20 @@ def general_gemm(
     ub_type: tex.CommOverlapType = None,
     extra_output: Optional[torch.Tensor] = None,
     bulk_overlap: bool = False,
+    C: Optional[torch.Tensor] = None,
 ) -> Iterable[Optional[torch.Tensor]]:
-    """GEMM supporting fp8 inputs."""
+    """GEMM supporting fp8 inputs.
+
+    With ``accumulate=True`` the product is added to the contents of
+    ``out``. Alternatively, ``C`` is a tensor with the output's shape
+    that is added to the product without being modified
+    (``out = alpha * A @ B + beta * C``).
+
+    """
 
     assert layout in ("TN", "NN", "NT"), f"GEMM layout {layout} not supported."
+    if accumulate and C is not None:
+        raise ValueError("Pass either accumulate=True or C, not both.")
     transa = layout[0] == "T"
     transb = layout[1] == "T"
 
@@ -258,8 +268,7 @@ def general_gemm(
     B = _unwrap_tensor(B, "columnwise" if transb else "rowwise")
 
     alpha = validate_gemm_scale(alpha, True)
-    beta = validate_gemm_scale(beta, accumulate)
-    workspace = get_cublas_workspace(A.device.index, ub is not None, False)
+    beta = validate_gemm_scale(beta, accumulate or C is not None)
 
     if ub_type is not None:
         assert ub is not None, (
@@ -279,7 +288,8 @@ def general_gemm(
 
     # If A or B are custom tensors -> dispatch to quantizers's qgemm implementation
     if is_custom(A) or is_custom(B):
-        return custom_gemm(
+        workspace = get_cublas_workspace(A.device.index, ub is not None, False)
+        out, *other_outputs = custom_gemm(
             A,
             B,
             workspace,
@@ -293,11 +303,16 @@ def general_gemm(
             bias,
             grad,
         )
+        if C is not None:
+            out.add_(C.reshape(out.shape), alpha=beta)
+        return out, *other_outputs
 
     _validate_native_gemm_output_quantizer(quantization_params)
 
     # Use bfloat16 as default bias_dtype
     bias_dtype = TE_DType[torch.bfloat16 if bias is None else bias.dtype]
+
+    workspace = get_cublas_workspace(A.device.index, True, False) if ub is not None else None
 
     args = (
         A,
@@ -313,8 +328,8 @@ def general_gemm(
         gelu_in,
         grad,  # grad
         workspace,
-        workspace.shape[0],
-        accumulate,
+        workspace.shape[0] if workspace is not None else 0,
+        accumulate or C is not None,
     )
     kwargs = {
         "comm_overlap": ub,
@@ -323,6 +338,7 @@ def general_gemm(
         "bulk_overlap": bulk_overlap,
         "alpha": alpha,
         "beta": beta,
+        "C": C,
     }
 
     if not _is_nvfp4_row_scaled_tensor(A) and not _is_nvfp4_row_scaled_tensor(B):
@@ -368,6 +384,7 @@ def general_gemm(
         gemm_args[14] = False  # accumulate after applying the outer scales
         gemm_kwargs = dict(kwargs)
         gemm_kwargs["beta"] = 0.0
+        gemm_kwargs["C"] = None  # added after applying the outer scales
         out, bias_grad, gelu_input, extra_output = tex.generic_gemm(*gemm_args, **gemm_kwargs)
         out_2d = out.reshape(-1, out.shape[-1])
 
@@ -389,6 +406,8 @@ def general_gemm(
         if bias is not None:
             assert not grad, "Row-scaled NVFP4 backward does not support fused bias gradient."
             out_2d.add_(bias.to(dtype=torch.float32))
+        if C is not None:
+            out_2d.add_(C.reshape(out_2d.shape), alpha=beta)
 
         if requested_out is not None:
             if accumulate:
@@ -510,6 +529,25 @@ def general_grouped_gemm(
     """
     TN layout Grouped GEMM with fp8 inputs.
     """
+    # Operand lists come from one recipe, so the first pair decides the dispatch.
+    if is_custom(A[0]) or is_custom(B[0]):
+        if gelu or D_dtype is not None:
+            raise NotImplementedError("Custom grouped GEMM supports neither GELU nor D_dtype")
+        return custom_grouped_gemm(
+            A,
+            B,
+            out,
+            quantization_params,
+            out_dtype,
+            m_splits=m_splits,
+            layout=layout,
+            single_output=single_output,
+            grad=grad,
+            accumulate=accumulate,
+            bias=bias,
+            use_bias=use_bias,
+        )
+
     num_gemms = len(A)
 
     transa = layout[0] == "T"
@@ -526,7 +564,6 @@ def general_grouped_gemm(
     out_dtype = TE_DType[out[0].dtype] if D_dtype is None else D_dtype
 
     sm_count = get_sm_count()
-    workspaces = get_cublas_workspace(A[0].device.index, False, True)
 
     if grad and use_bias:
         grad_bias = [
@@ -618,8 +655,8 @@ def general_grouped_gemm(
         single_output,
         gelu_input,  # this is pre_gelu_out
         grad,  # grad
-        workspaces,
-        workspaces[0].shape[0],
+        None,  # Allocate invocation-local scratch in the native binding.
+        0,
         accumulate,
         sm_count - int(os.getenv("NVTE_EXT_MARGIN_SM", str(sm_count))),
     )

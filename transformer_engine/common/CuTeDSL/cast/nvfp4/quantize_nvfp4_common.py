@@ -9,6 +9,7 @@ import logging
 import os
 from typing import Optional
 
+import cutlass
 from cutlass import cute
 from cutlass import BFloat16, Boolean, Float4E2M1FN, Float8E4M3FN, Float32, Int64
 from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
@@ -182,7 +183,7 @@ def compile_cutedsl_function_from_cfg(cfg):
             dtype,
             shape,
             stride_order=stride_order,
-            memspace=cute.AddressSpace.gmem,
+            memspace=cutlass.AddressSpace.gmem,
             assumed_align=align,
         )
 
@@ -243,7 +244,7 @@ def compile_cutedsl_function_from_cfg(cfg):
     # than a tensor so the runtime value can be null without changing the compiled ABI -- the
     # kernel does the null-check and the noop[0] == 1.0f test on device. The null address here
     # is only a compile-time placeholder for the pointer the dispatcher passes at launch.
-    noop_fake = cute.runtime.nullptr(Float32, mem_space=cute.AddressSpace.gmem, assumed_align=4)
+    noop_fake = cute.runtime.nullptr(Float32, mem_space=cutlass.AddressSpace.gmem, assumed_align=4)
 
     # mRngState: Philox {seed, offset}; present (and consumed) only for stochastic rounding.
     rng_state_fake = (

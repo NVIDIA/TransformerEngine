@@ -16,6 +16,8 @@ directly from C/C++, without Python.
    activation.h <activation>
    cast.h <cast>
    cudnn.h <cudnn>
+   ep.h <ep>
+   ep_gemm.h <ep_gemm>
    fused_attn.h <fused_attn>
    fused_rope.h <fused_rope>
    gemm.h <gemm>

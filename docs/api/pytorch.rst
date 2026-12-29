@@ -148,8 +148,7 @@ NCCL-based dispatch and combine for experts sharded across ranks. See
 
 ``MoeDispatch`` and ``MoeCombine`` can wrap the local expert operations in a
 ``transformer_engine.pytorch.ops.Sequential``. They share an ``EpConfig`` and
-an ``EpBuffer``; the guide shows how to connect the per-expert counts and
-routing weights through the sequence's extra-tensor channels.
+an ``EpBuffer``.
 
 .. autoapiclass:: transformer_engine.pytorch.ops.MoeDispatch
 
@@ -159,7 +158,11 @@ routing weights through the sequence's extra-tensor channels.
 
 .. autoapiclass:: transformer_engine.pytorch.ep.EpSmConfig
 
-.. autoapifunction:: transformer_engine.pytorch.ep.ep_bootstrap
+.. currentmodule:: transformer_engine.pytorch.ep
+
+.. autoapifunction:: ep_bootstrap
+
+.. currentmodule:: None
 
 .. autoapifunction:: transformer_engine.pytorch.ep.ep_finalize
 

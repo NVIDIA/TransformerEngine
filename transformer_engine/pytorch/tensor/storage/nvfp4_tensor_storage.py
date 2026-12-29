@@ -436,11 +436,11 @@ class NVFP4TensorStorage(QuantizedTensorStorage):
             self._amax_columnwise = None
 
     def _create_columnwise(self):
-        """
-        Update columnwise data and columnwise scale inv. Can only be used when using 2D scaling.
-        """
+        """Create columnwise data and scale inverses from unswizzled 2D-scaled data."""
         if self._quantizer is None or not self._quantizer.with_2d_quantization:
             raise RuntimeError("Cannot create columnwise data without 2D quantization enabled.")
+        if self._with_gemm_swizzled_scales:
+            raise RuntimeError("Cannot create columnwise data from GEMM-swizzled scales.")
         rowwise_data = self._rowwise_data
         if not rowwise_data.is_contiguous():
             rowwise_data = rowwise_data.contiguous()

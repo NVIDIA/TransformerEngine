@@ -31,6 +31,7 @@ from transformer_engine.common.CuTeDSL.cast.mxfp8.group_quantize_mxfp8_common im
 )
 from transformer_engine.common.CuTeDSL.utils import device_compute_capability
 from transformer_engine.pytorch import MXFP8Quantizer
+from mxfp8_utils import swizzle_mxfp8_scale
 
 recipe_available, reason_for_no_recipe = te.is_mxfp8_available(return_reason=True)
 
@@ -800,14 +801,38 @@ def get_gated_cfg_key(act, in_dtype, fp8_dtype, rowwise, colwise, swizzled, is_b
     )
 
 
-def run_gated_test_case(act, is_bwd, shape, block_size, in_dtype, fp8_dtype, swizzled=False):
+def fold_nan_block_scales(output, fp8_dtype, swizzled):
+    """Fold the E8M0 NaN scale (0xFF) of a rowwise block whose FP8 data is all NaN into 0. The
+    block dequantizes to NaN under either scale: CUDA's gated kernels write 0, and the CuTeDSL
+    kernels write NaN.
+    """
+    data = output["rowwise data"]
+    fp8 = torch.float8_e4m3fn if fp8_dtype == te.DType.kFloat8E4M3 else torch.float8_e5m2
+    M, N = data.shape
+    nan_blocks = data.view(fp8).float().isnan().view(M, N // 32, 32).all(dim=2)
+    scales = output["rowwise scales"]
+    if swizzled:
+        mask = torch.zeros_like(scales, dtype=torch.bool)
+        mask[:M, : N // 32] = nan_blocks
+        nan_blocks = swizzle_mxfp8_scale(mask.shape[0], 32 * mask.shape[1], mask, columnwise=False)
+    output["rowwise scales"] = scales.masked_fill(nan_blocks & (scales == 0xFF), 0)
+
+
+def run_gated_test_case(
+    act, is_bwd, shape, block_size, in_dtype, fp8_dtype, swizzled=False, all_bf16_act=False
+):
     """Assert the CuTeDSL and CUDA backends produce bit-identical gated activation outputs.
-    shape is (M, N): the gated input is [M, 2N].
+    shape is (M, N): the gated input is [M, 2N]. all_bf16_act fills the act half with every BF16
+    bit pattern in turn, specials included; a rowwise block whose data is then all NaN has scale 0
+    from CUDA and NaN from CuTeDSL (fold_nan_block_scales).
     """
     M, N = shape
     rowwise = block_size[1] != 1
     columnwise = block_size[0] != 1
     x, _ = generate_inputs(M, 2 * N, in_dtype)
+    if all_bf16_act:
+        bits = torch.arange(M * N, dtype=torch.int32, device="cuda") % 65536 - 32768
+        x[:, :N] = bits.to(torch.int16).view(torch.bfloat16).view(M, N)
     grad, _ = generate_inputs(M, N, in_dtype, seed=1)
 
     def run():
@@ -823,6 +848,9 @@ def run_gated_test_case(act, is_bwd, shape, block_size, in_dtype, fp8_dtype, swi
     assert_cutedsl_kernel_registered(
         get_gated_cfg_key(act, in_dtype, fp8_dtype, rowwise, columnwise, swizzled, is_bwd)
     )
+    # The NaN act values form runs of 127, so some rowwise blocks hold no finite value.
+    if all_bf16_act and rowwise:
+        fold_nan_block_scales(cutedsl_output, fp8_dtype, swizzled)
 
     layout = "swizzled" if swizzled else "linear"
     tag = (
@@ -853,6 +881,36 @@ def test_gated_sizes(swizzled, is_bwd, act, block_size, shape):
 @pytest.mark.parametrize("swizzled", SWIZZLE_MODES, ids=get_swizzle_id)
 def test_gated_dtypes(swizzled, is_bwd, act, fp8_dtype, in_dtype):
     run_gated_test_case(act, is_bwd, (256, 384), BOTH, in_dtype, fp8_dtype, swizzled)
+
+
+@pytest.mark.parametrize("in_dtype", IN_DTYPES, ids=get_dtype_id)
+@pytest.mark.parametrize("block_size", BLOCK_SIZES, ids=get_block_id)
+@pytest.mark.parametrize("act", GATED_ACTIVATIONS, ids=get_gated_id)
+def test_gated_swizzled_bwd_tails(act, block_size, in_dtype):
+    """Backward with GEMM-swizzled scales for every input dtype and output direction, on a row tail
+    and a 128-column tail."""
+    run_gated_test_case(act, True, (264, 384), block_size, in_dtype, te.DType.kFloat8E4M3, True)
+
+
+# 264x288 has a row tail and a 32-column tail, and act values below the sigmoid's fast-reciprocal
+# bound in the tail columns.
+@pytest.mark.parametrize("shape", [(256, 256), (264, 288)], ids=get_shape_id)
+@pytest.mark.parametrize("is_bwd", GATED_DIRECTIONS, ids=get_direction_id)
+@pytest.mark.parametrize("swizzled", SWIZZLE_MODES, ids=get_swizzle_id)
+def test_gated_swiglu_all_bf16_act_values(swizzled, is_bwd, shape):
+    """SwiGLU of every BF16 act value, including those (below the sigmoid's fast-reciprocal
+    bound, -inf, NaN) whose sigmoid needs the precise reciprocal."""
+    swiglu = next(a for a in GATED_ACTIVATIONS if a["name"] == "SwiGLU")
+    run_gated_test_case(
+        swiglu,
+        is_bwd,
+        shape,
+        BOTH,
+        torch.bfloat16,
+        te.DType.kFloat8E4M3,
+        swizzled,
+        all_bf16_act=True,
+    )
 
 
 OUT_DTYPES = [torch.float32, torch.bfloat16, torch.float16]

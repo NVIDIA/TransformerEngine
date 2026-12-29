@@ -27,6 +27,11 @@ _CUTLASS_DTYPE_FROM_STR = {
 }
 _STR_FROM_CUTLASS_DTYPE = {v: k for k, v in _CUTLASS_DTYPE_FROM_STR.items()}
 
+# Operand scaling modes, mirroring the C NVTEScalingMode enum (transformer_engine.h): BF16 operands
+# carry the delayed default, MXFP8 the 1D scaling.
+DELAYED_TENSOR_SCALING = 0
+MXFP8_1D_SCALING = 1
+
 logger = logging.getLogger("transformer_engine.cutedsl.utils")
 
 
@@ -73,6 +78,12 @@ def device_sm_count() -> int:
     kernel is compiled, so a compiled kernel assumes the SM count of the device it was compiled
     on; the C++ side keys kernels by SM architecture."""
     return cutlass.utils.HardwareInfo().get_device_multiprocessor_count()
+
+
+def tvm_ffi_function(compiled):
+    """The TVM-FFI function of a kernel compiled with ``--enable-tvm-ffi``, for registration."""
+    native = getattr(compiled, "__tvm_ffi_object__", lambda: None)()
+    return native if native is not None else compiled
 
 
 def str_to_cutlass_dtype(dtype_str: str):

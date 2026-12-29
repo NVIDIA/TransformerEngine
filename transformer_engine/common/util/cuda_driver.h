@@ -63,10 +63,13 @@ inline CUresult call(const char *symbol, ArgTs... args) {
 /*! \brief Ensure that the calling thread has a CUDA context
  *
  * Each thread maintains a stack of CUDA contexts. If the calling
- * thread has an empty stack, the primary context is added to the
- * stack.
+ * thread has an empty stack, the device's primary context is added
+ * to the stack. Only the first call on each thread checks; later
+ * calls do nothing.
+ *
+ * \param[in] device_id CUDA device (default is current device)
  */
-void ensure_context_exists();
+void ensure_context_exists(int device_id = -1);
 
 }  // namespace cuda_driver
 

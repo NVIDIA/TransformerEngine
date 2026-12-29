@@ -5,6 +5,9 @@
 Tests for eager GEMM-swizzling of weight scale factors during quantization.
 Except for the case when primary weights are in fp8, we preswizzle the weights during quantization
 instead of lazily swizzling inside every GEMM.
+
+Primary MXFP8/NVFP4 weights keep compact scales; with ``is_first_microbatch`` set, the modules
+swizzle them once into a cached view on the first micro-batch and reuse it afterwards.
 """
 
 import pytest
@@ -12,7 +15,11 @@ import torch
 
 import transformer_engine.pytorch as te
 from transformer_engine.common.recipe import MXFP8BlockScaling, NVFP4BlockScaling
-
+from transformer_engine.pytorch.module.grouped_linear import (
+    is_module_grouped_tensor_path_supported,
+)
+from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
+from transformer_engine.pytorch.tensor.utils import replace_raw_data
 
 mxfp8_available, reason_for_no_mxfp8 = te.is_mxfp8_available(return_reason=True)
 nvfp4_available, reason_for_no_nvfp4 = te.is_nvfp4_available(return_reason=True)
@@ -41,7 +48,9 @@ _LAYER_TYPES = ["Linear", "LayerNormLinear", "LayerNormMLP", "GroupedLinear"]
 _WEIGHT_SHAPES = [1024, 1056]
 
 
-def _make_module(layer_type, in_features, out_features, device, num_gemms=1):
+def _make_module(
+    layer_type, in_features, out_features, device, num_gemms=1, grouped_layout="legacy"
+):
     common = dict(bias=True, params_dtype=torch.bfloat16)
     if layer_type == "Linear":
         return te.Linear(in_features, out_features, **common).to(device)
@@ -51,7 +60,15 @@ def _make_module(layer_type, in_features, out_features, device, num_gemms=1):
         # fc1 (in->ffn) and fc2 (ffn->in) each own a weight, so two of each.
         return te.LayerNormMLP(in_features, out_features, **common).to(device)
     if layer_type == "GroupedLinear":
-        return te.GroupedLinear(num_gemms, in_features, out_features, **common).to(device)
+        common["bias"] = grouped_layout != "packed"
+        return te.GroupedLinear(
+            num_gemms,
+            in_features,
+            out_features,
+            single_grouped_weight=grouped_layout == "packed",
+            use_grouped_tensor=grouped_layout != "legacy",
+            **common,
+        ).to(device)
     raise ValueError(f"unknown layer type {layer_type}")
 
 
@@ -97,19 +114,15 @@ def _forward_backward(module, x, is_first_microbatch, recipe, m_splits):
     return weight_quantizers
 
 
-def _clone_params(src, dst):
-    """Copy src's parameters into dst so both modules start identical."""
-    with torch.no_grad():
-        dst_params = dict(dst.named_parameters())
-        for name, param in src.named_parameters():
-            dst_params[name].copy_(param)
-
-
-def _run_step(module, x, is_first_microbatch, recipe, m_splits):
+def _run_step(module, x, is_first_microbatch, recipe, m_splits=None):
     """One fwd+bwd; returns (output, dgrad, [wgrads]). Grads are reset each call
     so each microbatch is compared independently (no accumulation)."""
     x = x.detach().clone().requires_grad_(True)
     module.zero_grad(set_to_none=True)
+    if isinstance(module, te.GroupedLinear) and m_splits is None:
+        m_splits = [x.shape[0] // module.num_gemms] * module.num_gemms
+        if module.use_grouped_tensor:
+            m_splits = torch.tensor(m_splits, dtype=torch.int64, device=x.device)
     with te.autocast(enabled=True, recipe=recipe):
         if m_splits is None:
             out = module(x, is_first_microbatch=is_first_microbatch)
@@ -162,8 +175,8 @@ def test_weight_swizzling_with_primary_fp8_weights(layer_type, recipe_name):
     all-gathered (FSDP2) / optimizer-updated in its unswizzled layout, so the
     eager-swizzle optimization must stay off: the weight quantizer must keep
     ``optimize_for_gemm`` disabled and the weight parameter must not have
-    GEMM-swizzled scales. Workspace caching is not a use case here, so
-    ``is_first_microbatch`` is irrelevant and left unset.
+    GEMM-swizzled scales. ``is_first_microbatch`` is left unset; the cached
+    swizzled-scales view is covered by the cache tests below.
     """
     torch.manual_seed(1234)
     device = "cuda"
@@ -223,55 +236,171 @@ def test_weight_optimize_for_gemm_disabled_without_swizzle_fusion(layer_type):
         assert getattr(ws, "_with_gemm_swizzled_scales", False) is False
 
 
-@pytest.mark.parametrize("layer_type", _LAYER_TYPES)
-@pytest.mark.parametrize("recipe_name", _SWIZZLING_RECIPES)
-@pytest.mark.parametrize("features", _WEIGHT_SHAPES)
-def test_weight_caching_matches_no_caching(layer_type, recipe_name, features):
-    """Caching the quantized (pre-swizzled) weight across microbatches must be
-    numerically identical to the uncached flow that re-quantizes the weight every
-    microbatch. Verified per microbatch for fprop output, dgrad and wgrad, across
-    every swizzling recipe (MXFP8, NVFP4) and module type.
+_BATCH = 256
+_NUM_GEMMS = 2
 
-    The two paths are bit-comparable: the weights are constant (no optimizer
-    step), so re-quantization yields the same FP4/MXFP8 values, and swizzling is
-    a pure layout permutation -- the only difference is whether the swizzled
-    weight is computed once and cached or recomputed every microbatch.
-    """
-    torch.manual_seed(1234)
-    device = "cuda"
-    in_features, out_features = features, features
-    batch = 512
-    microbatches = 4
-    num_gemms = 2 if layer_type == "GroupedLinear" else 1
-    m_splits = _grouped_m_splits(layer_type, batch, num_gemms)
-    recipe = _make_recipe(recipe_name)
+_PRIMARY_CACHE_CASES = [
+    ("Linear", "mxfp8", (128, 256), "legacy"),
+    ("Linear", "nvfp4-2d", (128, 128), "legacy"),
+    ("Linear", "nvfp4-1d", (128, 128), "legacy"),
+    ("LayerNormLinear", "mxfp8", (128, 128), "legacy"),
+    ("LayerNormMLP", "nvfp4-2d", (128, 256), "legacy"),
+    ("GroupedLinear", "mxfp8", (128, 128), "legacy"),
+    ("GroupedLinear", "mxfp8", (128, 128), "discrete"),
+    ("GroupedLinear", "nvfp4-2d", (128, 128), "packed"),
+]
 
-    # Identical modules: one drives the cached path, one the uncached path.
-    cached = _make_module(layer_type, in_features, out_features, device, num_gemms)
-    uncached = _make_module(layer_type, in_features, out_features, device, num_gemms)
-    _clone_params(cached, uncached)
 
-    # Distinct inputs per microbatch (mirrors gradient accumulation: different
-    # data each microbatch, same weight).
-    inputs = [
-        torch.randn(batch, in_features, dtype=torch.bfloat16, device=device)
-        for _ in range(microbatches)
+def _require_recipe(recipe_name):
+    if recipe_name == "mxfp8" and not mxfp8_available:
+        pytest.skip(reason_for_no_mxfp8)
+    if recipe_name.startswith("nvfp4") and not nvfp4_available:
+        pytest.skip(reason_for_no_nvfp4)
+
+
+def _weight_buffers(weight):
+    attributes = (
+        (
+            "rowwise_data",
+            "columnwise_data",
+            "scale_inv",
+            "columnwise_scale_inv",
+            "amax",
+            "columnwise_amax",
+        )
+        if isinstance(weight, GroupedTensor)
+        else (
+            "_rowwise_data",
+            "_columnwise_data",
+            "_rowwise_scale_inv",
+            "_columnwise_scale_inv",
+            "_amax_rowwise",
+            "_amax_columnwise",
+        )
+    )
+    return {
+        attribute: getattr(weight, attribute)
+        for attribute in attributes
+        if getattr(weight, attribute, None) is not None
+    }
+
+
+def _scale_buffers(weight):
+    return {name: buffer for name, buffer in _weight_buffers(weight).items() if "scale_inv" in name}
+
+
+def _buffer_pointers(weight):
+    return {name: buffer.data_ptr() for name, buffer in _weight_buffers(weight).items()}
+
+
+@pytest.mark.parametrize(
+    "layer_type,recipe_name,features,primary,grouped_layout",
+    [
+        (layer_type, recipe_name, (features, features), False, "legacy")
+        for layer_type in _LAYER_TYPES
+        for recipe_name in ("mxfp8", "nvfp4-2d", "nvfp4-1d")
+        for features in _WEIGHT_SHAPES
     ]
-
-    for mb in range(microbatches):
-        # cached: is_first_microbatch=True on mb 0 quantizes+swizzles the weight
-        # once and caches it; later microbatches reuse the cached workspace.
-        # uncached: is_first_microbatch=None re-quantizes+re-swizzles every step.
-        c_out, c_dgrad, c_wgrads = _run_step(cached, inputs[mb], mb == 0, recipe, m_splits)
-        u_out, u_dgrad, u_wgrads = _run_step(uncached, inputs[mb], None, recipe, m_splits)
-        torch.testing.assert_close(
-            c_out, u_out, atol=0, rtol=0, msg=f"fprop output mismatch at microbatch {mb}"
+    + [
+        (layer_type, recipe_name, features, True, grouped_layout)
+        for layer_type, recipe_name, features, grouped_layout in _PRIMARY_CACHE_CASES
+    ],
+)
+def test_weight_caching_matches_no_caching(
+    layer_type, recipe_name, features, primary, grouped_layout
+):
+    """Creation, reuse, refresh, and relocation preserve outputs, gradients, and primary storage."""
+    _require_recipe(recipe_name)
+    torch.manual_seed(1234)
+    recipe = _make_recipe(recipe_name)
+    if grouped_layout != "legacy" and not is_module_grouped_tensor_path_supported(
+        recipe, torch.bfloat16
+    ):
+        pytest.skip("GroupedTensor GEMM is unavailable for this recipe.")
+    with te.quantized_model_init(enabled=primary, recipe=recipe):
+        module = _make_module(layer_type, *features, "cuda", _NUM_GEMMS, grouped_layout)
+    weights = [parameter for parameter in module.parameters() if parameter.ndim >= 2]
+    assert weights
+    cached_views = {}
+    cached_pointers = {}
+    num_steps = 3 if primary and recipe_name.startswith("nvfp4") else 2
+    for step in range(num_steps):
+        relocate = step == 2
+        if step:
+            with torch.no_grad():
+                for weight in weights:
+                    if relocate:
+                        if isinstance(weight, GroupedTensor):
+                            weight.rowwise_data = weight.rowwise_data.clone()
+                            weight.quantized_tensors = weight.split_into_quantized_tensors()
+                        else:
+                            replace_raw_data(weight, torch.empty_like(weight._rowwise_data))
+                    if isinstance(weight, GroupedTensor):
+                        weight.quantize(
+                            [
+                                torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+                                for shape in weight.tensor_shapes
+                            ]
+                        )
+                    else:
+                        updated = torch.randn(weight.shape, dtype=torch.bfloat16, device="cuda")
+                        if primary:
+                            weight.quantize_(updated)
+                        else:
+                            weight.copy_(updated)
+        source_pointers = [_buffer_pointers(weight) for weight in weights] if primary else []
+        source_scales = (
+            [
+                (buffer, buffer.clone())
+                for weight in weights
+                for buffer in _scale_buffers(weight).values()
+            ]
+            if primary
+            else []
         )
-        torch.testing.assert_close(
-            c_dgrad, u_dgrad, atol=0, rtol=0, msg=f"dgrad mismatch at microbatch {mb}"
-        )
-        assert len(c_wgrads) == len(u_wgrads)
-        for i, (cg, ug) in enumerate(zip(c_wgrads, u_wgrads)):
+        for microbatch in range(2):
+            inputs = torch.randn(_BATCH, features[0], dtype=torch.bfloat16, device="cuda")
+            expected = _run_step(module, inputs, None, recipe)
+            try:
+                if microbatch:
+                    for buffer, _ in source_scales:
+                        buffer.view(torch.uint8).bitwise_xor_(0x40)
+                actual = _run_step(module, inputs, microbatch == 0, recipe)
+                for buffer, saved in source_scales:
+                    expected_scales = saved.view(torch.uint8)
+                    if microbatch:
+                        expected_scales = expected_scales.bitwise_xor(0x40)
+                    torch.testing.assert_close(
+                        buffer.view(torch.uint8), expected_scales, rtol=0, atol=0
+                    )
+            finally:
+                if microbatch:
+                    for buffer, saved in source_scales:
+                        buffer.copy_(saved)
             torch.testing.assert_close(
-                cg, ug, atol=0, rtol=0, msg=f"wgrad[{i}] mismatch at microbatch {mb}"
+                actual, expected, rtol=0, atol=0, msg=f"step {step}, microbatch {microbatch}"
             )
+            assert len(module._fp8_workspaces) == len(weights)
+            for weight, (name, view) in zip(weights, module._fp8_workspaces.items()):
+                pointers = _buffer_pointers(view)
+                if name not in cached_views or (relocate and microbatch == 0):
+                    assert view is not cached_views.get(name)
+                    cached_views[name], cached_pointers[name] = view, pointers
+                assert view is cached_views[name]
+                assert pointers == cached_pointers[name]
+                if primary:
+                    assert view._with_gemm_swizzled_scales
+                    assert not view.requires_grad and view.grad_fn is None
+                    for attribute, source in _weight_buffers(weight).items():
+                        assert (pointers[attribute] != source.data_ptr()) == (
+                            "scale_inv" in attribute
+                        )
+            for weight, pointers in zip(weights, source_pointers):
+                assert _buffer_pointers(weight) == pointers
+                assert not weight._with_gemm_swizzled_scales
+                quantizer = (
+                    weight.quantizer if isinstance(weight, GroupedTensor) else weight._quantizer
+                )
+                assert not quantizer.optimize_for_gemm
+            for buffer, saved in source_scales:
+                torch.testing.assert_close(buffer, saved, rtol=0, atol=0)

@@ -148,11 +148,12 @@ using MaybeTensor = std::optional<at::Tensor>;
 std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool transb, py::object D,
                              py::handle quantizer, std::optional<DType> out_dtype, MaybeTensor bias,
                              DType bias_type, bool gelu, MaybeTensor gelu_in, bool grad,
-                             at::Tensor workspace, size_t workspaceSize, bool accumulate,
+                             MaybeTensor workspace, size_t workspaceSize, bool accumulate,
                              CommOverlapCore *comm_overlap = nullptr,
                              std::optional<CommOverlapType> comm_type = std::nullopt,
                              MaybeTensor extra_output = std::nullopt, bool bulk_overlap = false,
-                             float alpha = 1.0f, std::optional<float> beta = std::nullopt);
+                             float alpha = 1.0f, std::optional<float> beta = std::nullopt,
+                             MaybeTensor C = std::nullopt);
 
 at::Tensor strided_batched_gemm(py::handle A, bool transa, int64_t batch_dim_a, py::handle B,
                                 bool transb, int64_t batch_dim_b, at::Tensor D, int64_t batch_dim_d,
@@ -171,8 +172,9 @@ std::optional<std::vector<at::Tensor>> te_general_grouped_gemm(
     std::vector<py::handle> A, bool transa, std::vector<py::handle> B, bool transb,
     std::optional<std::vector<at::Tensor>> D, DType D_type, std::vector<int64_t> m_splits,
     std::vector<at::Tensor> bias, DType bias_type, bool single_output,
-    std::vector<at::Tensor> pre_gelu_out, bool grad, std::vector<at::Tensor> workspace,
-    size_t workspaceSize, bool accumulate, int math_sm_count);
+    std::vector<at::Tensor> pre_gelu_out, bool grad,
+    std::optional<std::vector<at::Tensor>> workspace, size_t workspaceSize, bool accumulate,
+    int math_sm_count);
 
 py::object te_general_grouped_gemm_for_grouped_tensor(
     py::handle A, bool transa, py::handle B, bool transb, py::handle D, py::object bias,
@@ -743,13 +745,17 @@ void fused_multi_row_unpadding(at::Tensor input, at::Tensor output,
 void inplace_swizzle_scale_for_gemm(py::handle &tensor);
 
 void inplace_multi_tensor_swizzle_scales_for_gemm(std::vector<py::object> &tensors,
-                                                  bool rowwise_usage, bool columnwise_usage);
+                                                  bool rowwise_usage, bool columnwise_usage,
+                                                  py::object out = py::none(),
+                                                  std::optional<at::Tensor> noop = std::nullopt);
 
 void inplace_multi_tensor_swizzle_scales_for_gemm_unchecked(std::vector<py::object> &tensors,
                                                             bool rowwise_usage,
                                                             bool columnwise_usage);
 
-void grouped_swizzle_for_gemm(py::handle &tensor, bool rowwise, bool columnwise);
+void grouped_swizzle_for_gemm(py::handle &tensor, bool rowwise, bool columnwise,
+                              py::object out = py::none(),
+                              std::optional<at::Tensor> noop = std::nullopt);
 
 /***************************************************************************************************
  * Expert Parallelism
@@ -765,9 +771,9 @@ void ep_initialize(uintptr_t comm_ptr, const std::string &group_name, int64_t nu
                    int64_t max_tokens_per_rank, int64_t max_recv_tokens_per_rank,
                    int64_t hidden_dim, pybind11::object max_token_dtype, bool zero_copy,
                    int64_t num_topk, bool drop_on_overflow, bool deterministic,
-                   int64_t dispatch_fwd_num_sms, int64_t combine_fwd_num_sms,
+                   int64_t reserved_sms, int64_t dispatch_fwd_num_sms, int64_t combine_fwd_num_sms,
                    int64_t dispatch_bwd_num_sms, int64_t combine_bwd_num_sms,
-                   int64_t shuffle_num_sms, int64_t preprocess_num_sms);
+                   int64_t shuffle_num_sms, int64_t preprocess_num_sms, bool overlap);
 
 void ep_finalize();
 
@@ -776,10 +782,6 @@ bool ep_get_zero_copy();
 
 // Returns the handle_mem byte size for the given layer config.
 int64_t ep_handle_mem_size(int64_t top_k, int64_t dispatch_output_per_expert_alignment);
-
-void ep_prepare(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens_per_expert,
-                int64_t top_k, int64_t dispatch_output_per_expert_alignment,
-                at::Tensor total_recv_tokens);
 
 void ep_dispatch(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens,
                  at::Tensor topk_weights, at::Tensor recv_tokens, at::Tensor recv_topk_weights,
