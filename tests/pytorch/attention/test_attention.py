@@ -227,7 +227,6 @@ def test_default_causal_mask_cache_capture(small_causal_mask_cache):
     torch.testing.assert_close(result, expected)
 
 
-
 def test_default_causal_mask_cache_compile(small_causal_mask_cache):
     device = torch.device("cuda", torch.cuda.current_device())
 
