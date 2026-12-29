@@ -1915,6 +1915,205 @@ class TestMoeEpSequential(_EpTestCase):
     @_eager_test_include
     @_mxfp8_align_test
     @_overlap_test
+    def test_moe_overlap_distributed_weight(self):
+        """FusedMoE supports distributed single_grouped_weight=True in BF16 and MXFP8
+        (both BF16 all-gather and native MXFP8 rowwise-fwd / columnwise-bwd all-gather) across
+        two steps without saving gathered weights."""
+        from transformer_engine.pytorch.constants import DType
+        from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
+        from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+        import transformer_engine_torch as tex
+
+        class _FakeSingleGroupedDistWeight(GroupedTensor):
+            is_distributed_weight = True
+
+            def _gathered(self, *, for_backward: bool):
+                if self.gather_quantized:
+                    q = MXFP8Quantizer(
+                        DType.kFloat8E4M3, rowwise=not for_backward, columnwise=for_backward
+                    )
+                    return tex.group_quantize(
+                        self._full_data.view(
+                            self._num_gemms * self._weight_shape[0], self._weight_shape[1]
+                        ),
+                        q,
+                        self._num_gemms,
+                        None,
+                    )
+                return GroupedTensor.make_grouped_tensor_from_rowwise_data(
+                    num_tensors=self._num_gemms,
+                    tensor_shape=self._weight_shape,
+                    rowwise_data=self._full_data.reshape(-1),
+                    dtype=self._full_data.dtype,
+                )
+
+            def materialize_group_for_forward(self):
+                self.calls["fwd"] += 1
+                return self._gathered(for_backward=False)
+
+            def materialize_group_for_backward(self):
+                self.calls["bwd"] += 1
+                return self._gathered(for_backward=True)
+
+            def finalize_group_grads(self, wgrads, **kwargs):
+                self.calls["finalize"] += 1
+                g = wgrads[0] if isinstance(wgrads, (list, tuple)) else wgrads
+                self.finalized_ptrs = [g.data_ptr()]
+                self.main_grad.add_(g[: self._owned].to(self.main_grad.dtype))
+                self.grad_added_to_main_grad = True
+                return None
+
+            def grad_buffer(self):
+                self.grad_buffer_calls += 1
+                return self.wgrad_scratch
+
+        def _wrap_dist_weight(fc_op, num_gemms, *, gather_quantized: bool):
+            full_data = (
+                fc_op.weight.rowwise_data.view(
+                    num_gemms, fc_op.out_features, fc_op.in_features
+                )
+                .detach()
+                .clone()
+            )
+            owned = max(1, num_gemms // 2)
+            shard_data = full_data[:owned].clone().contiguous()
+            shard = GroupedTensor.make_grouped_tensor_from_rowwise_data(
+                num_tensors=owned,
+                tensor_shape=(fc_op.out_features, fc_op.in_features),
+                rowwise_data=shard_data.view(-1),
+                dtype=shard_data.dtype,
+            )
+            param = torch.nn.Parameter(shard)
+            param.__class__ = _FakeSingleGroupedDistWeight
+            param._full_data = full_data
+            param._num_gemms = num_gemms
+            param._owned = owned
+            param._weight_shape = (fc_op.out_features, fc_op.in_features)
+            param.main_grad = torch.zeros(
+                (owned, fc_op.out_features, fc_op.in_features),
+                dtype=torch.float32,
+                device=full_data.device,
+            )
+            param.wgrad_scratch = torch.full_like(
+                full_data, 1234.0, dtype=param.main_grad.dtype
+            )
+            param.grad_buffer_calls = 0
+            param.grad_added_to_main_grad = False
+            param.calls = {"fwd": 0, "bwd": 0, "finalize": 0}
+            param.finalized_ptrs = []
+            param.gather_quantized = gather_quantized
+            fc_op._parameters["weight"] = param
+            return fc_op.weight
+
+        device = self.cfg.device
+        cases = [(None, False)]
+        if len(_overlap_recipes()) > 1:
+            mxfp8 = MXFP8BlockScaling()
+            cases += [(mxfp8, False), (mxfp8, True)]
+
+        for recipe, gather_quantized in cases:
+            with self.subTest(recipe=recipe, gather_quantized=gather_quantized):
+                if recipe is not None and not te_ops.fused.GroupedMLP_CuTeGEMMGLU.is_supported():
+                    self.skipTest("the MXFP8 reference backend is not supported here")
+                config = self._overlap_config(recipe)
+                if (
+                    recipe is not None
+                    and torch.cuda.get_device_capability() == (10, 7)
+                    and config.recv_capacity_per_rank == 256
+                ):
+                    self.skipTest(
+                        "SM 10.7 MXFP8 main_grad weight gradients need more than 256 rows"
+                    )
+
+                buffer = self._make_buffer_from_config(config)
+                dist_ops = self._moe_ops(
+                    config, buffer, accumulate_into_main_grad=True, dtype=torch.bfloat16
+                )
+                ref_ops = self._moe_ops(
+                    config, buffer, accumulate_into_main_grad=True, dtype=torch.bfloat16
+                )
+                if recipe is not None:
+                    self._scale_weights(dist_ops)
+                with torch.no_grad():
+                    for d_fc, r_fc in ((dist_ops[1], ref_ops[1]), (dist_ops[3], ref_ops[3])):
+                        r_fc.weight.rowwise_data.copy_(d_fc.weight.rowwise_data)
+                        r_fc.weight.main_grad = torch.zeros(
+                            (d_fc.num_groups * d_fc.out_features, d_fc.in_features),
+                            dtype=torch.float32,
+                            device=device,
+                        )
+                        r_fc.weight.grad_added_to_main_grad = False
+
+                num_gemms = dist_ops[1].num_groups
+                leaders = [
+                    _wrap_dist_weight(dist_ops[1], num_gemms, gather_quantized=gather_quantized),
+                    _wrap_dist_weight(dist_ops[3], num_gemms, gather_quantized=gather_quantized),
+                ]
+                calls = self._moe_calls(2)
+                norm_rtol = 2e-2 if recipe is None else 1 / 32
+
+                dist_model = te_ops.Sequential(*dist_ops)
+                ref_model = te_ops.Sequential(*ref_ops)
+
+                for step, (tokens, topk_idx, w, grad_out) in enumerate(calls, start=1):
+                    if step == 2:
+                        with torch.no_grad():
+                            for leader, r_fc in zip(leaders, (ref_ops[1], ref_ops[3])):
+                                leader._full_data = (leader._full_data * 0.5).contiguous()
+                                r_fc.weight.rowwise_data.copy_(leader._full_data.reshape(-1))
+
+                    with self._moe_fusion(True), te.autocast(
+                        enabled=recipe is not None, recipe=recipe
+                    ):
+                        x = tokens.clone().requires_grad_(True)
+                        topk_w = w.clone().requires_grad_(True)
+                        y = dist_model(x, topk_idx, topk_w, topk_idx)
+                        y.backward(grad_out)
+
+                    with self._moe_fusion(False), te.autocast(
+                        enabled=recipe is not None, recipe=recipe
+                    ):
+                        x_ref = tokens.clone().requires_grad_(True)
+                        topk_w_ref = w.clone().requires_grad_(True)
+                        y_ref = ref_model(x_ref, topk_idx, topk_w_ref, topk_idx)
+                        y_ref.backward(grad_out)
+
+                    torch.cuda.synchronize()
+                    self._assert_fusion(dist_model, True)
+                    self._assert_fusion(ref_model, False)
+
+                    for leader in leaders:
+                        self.assertEqual(
+                            leader.calls, {"fwd": step, "bwd": step, "finalize": step}
+                        )
+                        self.assertEqual(leader.grad_buffer_calls, step)
+                        self.assertEqual(leader.finalized_ptrs, [leader.wgrad_scratch.data_ptr()])
+                        self.assertTrue(leader.grad_added_to_main_grad)
+                        self.assertIsNone(leader.grad)
+
+                    for got, want in (
+                        (y.detach(), y_ref.detach()),
+                        (x.grad, x_ref.grad),
+                        (topk_w.grad, topk_w_ref.grad),
+                    ):
+                        if recipe is None and UNFUSED_BF16_MLP_REFERENCE:
+                            _assert_close_in_norm(got, want, rtol=norm_rtol)
+                        else:
+                            torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2)
+                    for leader, r_fc in zip(leaders, (ref_ops[1], ref_ops[3])):
+                        ref_g = r_fc.weight.main_grad.view(
+                            num_gemms, r_fc.out_features, r_fc.in_features
+                        )[: leader._owned]
+                        if recipe is None and not UNFUSED_BF16_MLP_REFERENCE:
+                            torch.testing.assert_close(
+                                leader.main_grad, ref_g, rtol=2e-2, atol=2e-2
+                            )
+                        else:
+                            _assert_close_in_norm(leader.main_grad, ref_g, rtol=norm_rtol)
+
+    @_eager_test_include
+    @_mxfp8_align_test
+    @_overlap_test
     def test_moe_overlap_op_bitwise(self):
         """Two fused runs under PyTorch deterministic algorithms produce identical outputs and
         gradients."""
