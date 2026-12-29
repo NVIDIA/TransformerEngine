@@ -298,6 +298,9 @@ FP8 Configuration
    :Type: ``int`` (0 or 1)
    :Default: ``1``
    :Description: When FP8 attention is enabled in PyTorch or JAX, control whether the backward pass also uses FP8. ``1`` = FP8 forward and backward, ``0`` = FP8 forward and FP16/BF16 backward.
+      PyTorch cuDNN per-tensor FP8 attention uses FP16/BF16 backward when the full
+      KV sequence length exceeds :math:`28672(1-p)`, where :math:`p` is the effective
+      dropout probability, to protect value gradients in diffuse attention.
 
 .. envvar:: NVTE_DPA_FP8CS_O_in_F16
 
@@ -306,8 +309,8 @@ FP8 Configuration
    :Description: For current-scaled FP8 attention in PyTorch, control the precision
       of the forward output tensor consumed by the backward pass. ``1`` = use FP16/BF16
       output in backward, ``0`` = quantize it to FP8. This option does not affect MXFP8
-      attention or FP16/BF16 backward selected with ``NVTE_FP8_DPA_BWD=0``. JAX attention
-      does not support current tensor scaling and ignores this option.
+      attention or FP16/BF16 backward. JAX attention does not support current tensor
+      scaling and ignores this option.
 
 .. envvar:: NVTE_DPA_FP8_RECIPE
 
@@ -655,6 +658,13 @@ Using Specific Attention Backend
 
 Configuring FP8 for Attention
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+For PyTorch per-tensor FP8 fused attention, cuDNN's internal softmax scale is
+derived from the FP8 format and the effective dropout probability for both
+delayed and current scaling. For E4M3, the scale is 448 without dropout and
+:math:`448(1-p)` with dropout probability :math:`p`. This also applies when a
+custom recipe selects the per-tensor FP8 fused backend. The custom ``dpa/s``
+quantizer does not control the cuDNN softmax scale.
 
 .. code-block:: bash
 
