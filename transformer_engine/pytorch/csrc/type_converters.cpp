@@ -371,6 +371,11 @@ GroupedTensorWrapper GroupedTensorFromPyTorchGroupedTensor(py::handle tensor) {
   const bool with_gemm_swizzled = tensor.attr("_with_gemm_swizzled_scales").cast<bool>();
   ret.set_with_gemm_swizzled_scales(with_gemm_swizzled);
 
+  if (py::hasattr(tensor, "_block_scaling_rowwise_scale_layout")) {
+    ret.set_block_scaling_rowwise_scale_layout(
+        static_cast<uint8_t>(tensor.attr("_block_scaling_rowwise_scale_layout").cast<int>()));
+  }
+
   if (py::hasattr(tensor, "_row_scaled_nvfp4")) {
     ret.set_row_scaled_nvfp4(tensor.attr("_row_scaled_nvfp4").cast<bool>());
   }

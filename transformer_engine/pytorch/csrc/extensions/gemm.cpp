@@ -76,6 +76,29 @@ namespace transformer_engine::pytorch {
 
 namespace detail {
 
+// Compact rowwise scales are a transport format, not a cuBLAS scale layout.
+TensorWrapper make_gemm_operand(py::handle tensor, bool rowwise) {
+  auto operand = makeTransformerEngineTensor(tensor, py::none());
+  if (rowwise && operand.scaling_mode() == NVTE_BLOCK_SCALING_1D) {
+    NVTE_CHECK(tensor.attr("_block_scaling_rowwise_scale_layout").cast<int>() ==
+                   static_cast<int>(
+                       transformer_engine::detail::FP8BlockwiseRowwiseOption::ROWWISE_GEMM_READY),
+               "FP8 blockwise GEMM requires GEMM-ready rowwise scales, not compact scales.");
+  }
+  return operand;
+}
+
+GroupedTensorWrapper make_grouped_gemm_operand(py::handle tensor, bool rowwise) {
+  auto operand = GroupedTensorFromPyTorchGroupedTensor(tensor);
+  if (rowwise && operand.scaling_mode() == NVTE_BLOCK_SCALING_1D) {
+    NVTE_CHECK(operand.get_block_scaling_rowwise_scale_layout() ==
+                   static_cast<uint8_t>(
+                       transformer_engine::detail::FP8BlockwiseRowwiseOption::ROWWISE_GEMM_READY),
+               "Run group_requantize_inplace before grouped GEMM with compact rowwise scales.");
+  }
+  return operand;
+}
+
 bool is_low_precision(const DType type) {
   return type == DType::kFloat8E4M3 || type == DType::kFloat8E5M2;
 }
@@ -219,8 +242,8 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
   NVTE_CHECK(!A.is_none(), "Tensor A has not been provided");
   NVTE_CHECK(!B.is_none(), "Tensor B has not been provided");
   auto none = py::none();
-  TensorWrapper A_tensor = makeTransformerEngineTensor(A, none);
-  TensorWrapper B_tensor = makeTransformerEngineTensor(B, none);
+  TensorWrapper A_tensor = detail::make_gemm_operand(A, transa);
+  TensorWrapper B_tensor = detail::make_gemm_operand(B, !transb);
 
   const bool low_precision =
       detail::is_low_precision(A_tensor.dtype()) || detail::is_low_precision(B_tensor.dtype());
@@ -656,9 +679,8 @@ at::Tensor strided_batched_gemm(py::handle A, bool transa, int64_t batch_dim_a, 
     NVTE_CHECK(beta.value() == 0.0f,
                "Trying to use non-zero beta while not accumulating into D tensor.");
   }
-  const auto none = py::none();
-  TensorWrapper A_tensor = makeTransformerEngineTensor(A, none);
-  TensorWrapper B_tensor = makeTransformerEngineTensor(B, none);
+  TensorWrapper A_tensor = detail::make_gemm_operand(A, transa);
+  TensorWrapper B_tensor = detail::make_gemm_operand(B, !transb);
   TensorWrapper D_tensor = makeTransformerEngineTensor(D);
   auto te_workspace = makeTransformerEngineTensor(
       workspace.data_ptr(), std::vector<size_t>{workspace.nbytes()}, DType::kByte);
@@ -804,13 +826,12 @@ std::optional<std::vector<at::Tensor>> te_general_grouped_gemm(
     output_data_ptr = (*D)[0].data_ptr();
   }
 
-  const auto none = py::none();
   std::vector<TensorWrapper> te_A_wrappers, te_B_wrappers, te_D_wrappers, te_bias_wrappers,
       te_pre_gelu_out_wrappers;
   std::vector<at::Tensor> D_vectors;
   for (size_t i = 0; i < A.size(); i++) {
-    auto te_A = makeTransformerEngineTensor(A[i], none);
-    auto te_B = makeTransformerEngineTensor(B[i], none);
+    auto te_A = detail::make_gemm_operand(A[i], transa);
+    auto te_B = detail::make_gemm_operand(B[i], !transb);
 
     // if there is single output
     at::Tensor out_tensor;
@@ -971,8 +992,8 @@ py::object te_general_grouped_gemm_for_grouped_tensor(
   // Assumes all tensors passed are on the same device.
   at::cuda::CUDAGuard device_guard(workspace_cublas.device());
 
-  auto grouped_A = GroupedTensorFromPyTorchGroupedTensor(A);
-  auto grouped_B = GroupedTensorFromPyTorchGroupedTensor(B);
+  auto grouped_A = make_grouped_gemm_operand(A, transa);
+  auto grouped_B = make_grouped_gemm_operand(B, !transb);
   auto grouped_D = GroupedTensorFromPyTorchGroupedTensor(D);
 
   const size_t num_tensors = grouped_A.num_tensors();
@@ -1047,7 +1068,7 @@ py::object te_general_grouped_gemm_for_discrete_in(
   // Assumes all tensors passed are on the same device.
   at::cuda::CUDAGuard device_guard(workspace_cublas.device());
 
-  auto grouped_B = GroupedTensorFromPyTorchGroupedTensor(B);
+  auto grouped_B = make_grouped_gemm_operand(B, !transb);
   auto grouped_D = GroupedTensorFromPyTorchGroupedTensor(D);
 
   const auto A_list = py::cast<std::vector<py::object>>(A);
@@ -1065,9 +1086,8 @@ py::object te_general_grouped_gemm_for_discrete_in(
   std::vector<NVTETensor> te_A_vector;
   te_A_wrappers.reserve(num_tensors);
   te_A_vector.reserve(num_tensors);
-  const auto none = py::none();
   for (const auto& tensor : A_list) {
-    te_A_wrappers.emplace_back(makeTransformerEngineTensor(tensor, none));
+    te_A_wrappers.emplace_back(detail::make_gemm_operand(tensor, transa));
     te_A_vector.emplace_back(te_A_wrappers.back().data());
   }
 
@@ -1146,8 +1166,8 @@ py::object te_general_grouped_gemm_for_discrete_out(
 
   NVTE_CHECK(bias.is_none(), "Bias is not supported for discrete output grouped GEMM.");
 
-  auto grouped_A = GroupedTensorFromPyTorchGroupedTensor(A);
-  auto grouped_B = GroupedTensorFromPyTorchGroupedTensor(B);
+  auto grouped_A = make_grouped_gemm_operand(A, transa);
+  auto grouped_B = make_grouped_gemm_operand(B, !transb);
 
   const auto D_list = py::cast<std::vector<py::object>>(D);
   const size_t num_tensors = grouped_A.num_tensors();
