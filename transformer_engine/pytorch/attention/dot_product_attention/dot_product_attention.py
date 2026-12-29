@@ -1019,7 +1019,7 @@ class DotProductAttention(TransformerEngineBaseModule):
             when loading older Transformer Engine checkpoints. Will phase out
             this hook in Transformer Engine 2.0.
             """
-            for key in incompatible_keys.missing_keys:
+            for key in list(incompatible_keys.missing_keys):
                 if "core_attention._extra_state" in key:
                     incompatible_keys.missing_keys.remove(key)
 
