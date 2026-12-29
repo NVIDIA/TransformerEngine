@@ -1969,9 +1969,7 @@ class TestMoeEpSequential(_EpTestCase):
 
         def _wrap_dist_weight(fc_op, num_gemms, *, gather_quantized: bool):
             full_data = (
-                fc_op.weight.rowwise_data.view(
-                    num_gemms, fc_op.out_features, fc_op.in_features
-                )
+                fc_op.weight.rowwise_data.view(num_gemms, fc_op.out_features, fc_op.in_features)
                 .detach()
                 .clone()
             )
@@ -1994,9 +1992,7 @@ class TestMoeEpSequential(_EpTestCase):
                 dtype=torch.float32,
                 device=full_data.device,
             )
-            param.wgrad_scratch = torch.full_like(
-                full_data, 1234.0, dtype=param.main_grad.dtype
-            )
+            param.wgrad_scratch = torch.full_like(full_data, 1234.0, dtype=param.main_grad.dtype)
             param.grad_buffer_calls = 0
             param.grad_added_to_main_grad = False
             param.calls = {"fwd": 0, "bwd": 0, "finalize": 0}
@@ -2083,9 +2079,7 @@ class TestMoeEpSequential(_EpTestCase):
                     self._assert_fusion(ref_model, False)
 
                     for leader in leaders:
-                        self.assertEqual(
-                            leader.calls, {"fwd": step, "bwd": step, "finalize": step}
-                        )
+                        self.assertEqual(leader.calls, {"fwd": step, "bwd": step, "finalize": step})
                         self.assertEqual(leader.grad_buffer_calls, step)
                         self.assertEqual(leader.finalized_ptrs, [leader.wgrad_scratch.data_ptr()])
                         self.assertTrue(leader.grad_added_to_main_grad)

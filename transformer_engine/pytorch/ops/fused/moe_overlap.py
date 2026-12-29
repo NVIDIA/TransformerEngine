@@ -190,9 +190,7 @@ class FusedMoE(FusedOperation):
             counts_ready.record()
         is_dist = is_distributed_weight(self.basic_ops[1].weight)
         fc1_weight = self._forward_weight_operands(1, backward and not is_dist, is_dist=is_dist)
-        fc2_weight = (
-            None if is_dist else self._forward_weight_operands(3, backward, is_dist=False)
-        )
+        fc2_weight = None if is_dist else self._forward_weight_operands(3, backward, is_dist=False)
         tokens, transport = operands.dispatch_input(input_, device)
 
         # Eager sizes the recv buffers to this receive; the GEMMs compile once at the dropless ceiling.
