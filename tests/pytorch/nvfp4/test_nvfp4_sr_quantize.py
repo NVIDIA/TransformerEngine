@@ -393,7 +393,8 @@ def check_group_quantization_nvfp4_versus_reference(
     "M, N",
     [
         (8192, 8192),
-        (8192, 8256),  # to test the nonfused RHT path
+        (8192, 8256),  # 64-aligned (fused on SM100-110, nonfused elsewhere)
+        (8192, 8224),  # 32-aligned non-64-aligned (tests the nonfused RHT path)
     ],
 )
 @pytest.mark.parametrize("x_dtype", [torch.float32, torch.bfloat16], ids=str)
@@ -530,3 +531,168 @@ def test_grouped_row_scaled_stochastic_rounding_capture_redraws() -> None:
     graph.replay()
     torch.cuda.synchronize()
     assert not torch.equal(first, grouped.rowwise_data), "graph replays reuse the same SR draw"
+
+
+def _assert_adjacent_fp4(
+    qx: torch.Tensor, sx: torch.Tensor, amax: torch.Tensor, reference: torch.Tensor
+) -> None:
+    block_scale = sx.repeat_interleave(16, dim=1).view(torch.float8_e4m3fn).to(torch.float32)
+    block_scale = block_scale[: reference.shape[0], : reference.shape[1]] * (amax / (6.0 * 448))
+    exact = (reference.float() / block_scale).clamp(-6.0, 6.0)
+    magnitude = exact.abs()
+    step = torch.where(magnitude >= 4.0, 2.0, torch.where(magnitude >= 2.0, 1.0, 0.5))
+    gap = (fp4_to_fp32(unpack_fp4(qx)) - exact).abs()
+    assert torch.all(gap <= step * 1.0001), f"largest gap to the exact value is {gap.max()}"
+
+
+@pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
+@pytest.mark.parametrize("M, N", [(512, 576), (512, 1024), (512, 5120)])
+def test_rht_fused_stochastic_rounding_adjacent_and_cuda_graph(M: int, N: int) -> None:
+    """Fused RHT SR brackets exact values and redraws across CUDA graph replays."""
+    torch.manual_seed(seed)
+    x = torch.randn((M, N), dtype=torch.bfloat16, device="cuda")
+
+    q, s, q_t, s_t, amax, amax_t = quantize_fp4(
+        x, use_stochastic_rounding=True, use_2D=False, use_RHT=True
+    )
+    q2, _, q_t2, _, _, _ = quantize_fp4(x, use_stochastic_rounding=True, use_2D=False, use_RHT=True)
+    assert not torch.equal(q, q2), "two fused RHT SR rowwise draws are identical"
+    assert not torch.equal(q_t, q_t2), "two fused RHT SR columnwise draws are identical"
+
+    _assert_adjacent_fp4(q, s, amax, x)
+    _assert_adjacent_fp4(q_t, s_t, amax_t, RHT(x.t().contiguous()))
+
+    quantizer = NVFP4Quantizer(
+        rowwise=True,
+        columnwise=True,
+        with_amax_reduction=False,
+        with_rht=True,
+        with_post_rht_amax=True,
+        stochastic_rounding=True,
+    )
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        quantizer(x)
+    torch.cuda.current_stream().wait_stream(stream)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = quantizer(x)
+
+    graph.replay()
+    row_first = out._rowwise_data.clone()
+    col_first = out._columnwise_data.clone()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert not torch.equal(row_first, out._rowwise_data), "graph replay reused rowwise SR draw"
+    assert not torch.equal(col_first, out._columnwise_data), "graph replay reused colwise SR draw"
+
+
+@pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
+@pytest.mark.parametrize("N", [1024, 5120, 6144])
+@pytest.mark.parametrize("optimize_for_gemm", [False, True], ids=["compact", "swizzled"])
+def test_graph_safe_group_rht_stochastic_rounding(N: int, optimize_for_gemm: bool) -> None:
+    """Graph-safe grouped RHT SR (adaptive k_tile_size) is unbiased and redraws in CUDA graph."""
+    torch.manual_seed(seed)
+    split_sections = [256, 0, 384, 128]
+    M = sum(split_sections)
+    x = torch.randn((M, N), dtype=torch.bfloat16, device="cuda") * 2 - 1
+    first_dims = torch.tensor(split_sections, dtype=torch.int64, device="cuda")
+
+    def make_quantizer(sr: bool) -> NVFP4Quantizer:
+        q = NVFP4Quantizer(
+            rowwise=True,
+            columnwise=True,
+            with_amax_reduction=False,
+            with_rht=True,
+            with_post_rht_amax=True,
+            stochastic_rounding=sr,
+        )
+        q.optimize_for_gemm = optimize_for_gemm
+        return q
+
+    def unswizzle_if_needed(scale: torch.Tensor) -> torch.Tensor:
+        if not optimize_for_gemm:
+            return scale
+        padded_rows, padded_cols = scale.shape
+        return (
+            scale.view(torch.uint8)
+            .reshape(padded_rows // 128, padded_cols // 4, 32, 4, 4)
+            .permute(0, 3, 2, 1, 4)
+            .reshape(padded_rows, padded_cols)
+        )
+
+    rn_splits = tex.group_quantize(
+        x, make_quantizer(False), len(split_sections), first_dims
+    ).split_into_quantized_tensors()
+
+    n_iters = 40
+    x_splits = torch.split(x, split_sections)
+    sr_row_accum = [torch.zeros_like(xs, dtype=torch.float32) for xs in x_splits]
+    sr_col_accum = [
+        torch.zeros((N, xs.shape[0]), dtype=torch.float32, device="cuda") for xs in x_splits
+    ]
+
+    first_row = None
+    first_col = None
+    for it in range(n_iters):
+        sr_out = tex.group_quantize(x, make_quantizer(True), len(split_sections), first_dims)
+        if it == 0:
+            first_row = sr_out.rowwise_data.clone()
+            first_col = sr_out.columnwise_data.clone()
+        elif it == 1:
+            assert not torch.equal(first_row, sr_out.rowwise_data)
+            assert not torch.equal(first_col, sr_out.columnwise_data)
+        for idx, (m_i, out_i) in enumerate(
+            zip(split_sections, sr_out.split_into_quantized_tensors())
+        ):
+            if m_i == 0:
+                continue
+            sx = unswizzle_if_needed(out_i._rowwise_scale_inv)
+            sx_t = unswizzle_if_needed(out_i._columnwise_scale_inv)
+            sr_row_accum[idx] += dequantize_fp4(
+                out_i._rowwise_data.view(torch.uint8), sx, out_i._amax_rowwise
+            )
+            sr_col_accum[idx] += dequantize_fp4(
+                out_i._columnwise_data.view(torch.uint8), sx_t, out_i._amax_columnwise
+            )
+
+    for idx, (m_i, xs, rn_i) in enumerate(zip(split_sections, x_splits, rn_splits)):
+        if m_i == 0:
+            continue
+        sx_rn = unswizzle_if_needed(rn_i._rowwise_scale_inv)
+        sx_t_rn = unswizzle_if_needed(rn_i._columnwise_scale_inv)
+        dq_rn = dequantize_fp4(rn_i._rowwise_data.view(torch.uint8), sx_rn, rn_i._amax_rowwise)
+        dq_t_rn = dequantize_fp4(
+            rn_i._columnwise_data.view(torch.uint8), sx_t_rn, rn_i._amax_columnwise
+        )
+        y = RHT(xs.t().contiguous())
+        rmse_rn = torch.sqrt(((dq_rn - xs).float() ** 2).mean())
+        rmse_sr = torch.sqrt(((sr_row_accum[idx] / n_iters - xs).float() ** 2).mean())
+        rmse_t_rn = torch.sqrt(((dq_t_rn - y).float() ** 2).mean())
+        rmse_t_sr = torch.sqrt(((sr_col_accum[idx] / n_iters - y).float() ** 2).mean())
+        assert rmse_sr < rmse_rn, f"split {idx} rowwise SR RMSE {rmse_sr} >= RN RMSE {rmse_rn}"
+        assert (
+            rmse_t_sr < rmse_t_rn
+        ), f"split {idx} colwise SR RMSE {rmse_t_sr} >= RN RMSE {rmse_t_rn}"
+
+    # Verify CUDA graph replay redraws distinct SR outputs for grouped RHT.
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    q_graph = make_quantizer(True)
+    with torch.cuda.stream(stream):
+        tex.group_quantize(x, q_graph, len(split_sections), first_dims)
+    torch.cuda.current_stream().wait_stream(stream)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        grouped = tex.group_quantize(x, q_graph, len(split_sections), first_dims)
+
+    graph.replay()
+    g_row_0 = grouped.rowwise_data.clone()
+    g_col_0 = grouped.columnwise_data.clone()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert not torch.equal(g_row_0, grouped.rowwise_data), "grouped graph replay reused row SR"
+    assert not torch.equal(g_col_0, grouped.columnwise_data), "grouped graph replay reused col SR"

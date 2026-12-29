@@ -1493,9 +1493,11 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
             return True
         if isinstance(quantizer, NVFP4Quantizer):
             rows, cols = weight.numel() // weight.shape[-1], weight.shape[-1]
-            arch_supported = get_device_compute_capability() >= (10, 0)
+            cc = get_device_compute_capability()
+            arch_supported = cc >= (10, 0)
             if quantizer.with_rht:
-                return arch_supported and rows % 64 == 0 and cols % 128 == 0
+                col_align = 64 if (10, 0) <= cc <= (11, 0) else 128
+                return arch_supported and rows % 64 == 0 and cols % col_align == 0
             return (
                 arch_supported
                 and quantizer.with_2d_quantization

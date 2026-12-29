@@ -497,3 +497,66 @@ def test_grouped_tensor_nvfp4_with_paged_stashing(
         valid_M=valid_M,
         optimize_for_gemm=optimize_for_gemm,
     )
+
+
+@pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
+@pytest.mark.parametrize("N", [2560, 5120, 6144])
+@pytest.mark.parametrize("optimize_for_gemm", [False, True], ids=["compact", "swizzled"])
+def test_grouped_rht_adaptive_k_tile_and_amax_edges(N: int, optimize_for_gemm: bool) -> None:
+    """Cover grouped RHT adaptive k_tile_size boundary (N<=5120 vs N>5120) and amax edge values."""
+    split_sections = [256, 0, 512, 128]
+    M = sum(split_sections)
+    buf_M = M + 256  # paged stashing tail filled with large garbage
+    torch.manual_seed(42)
+    x = torch.randn((buf_M, N), dtype=torch.bfloat16, device="cuda")
+    # Expert 0: all zeros; Expert 2: single tail outlier; Stashed tail: huge garbage.
+    x[: split_sections[0]].zero_()
+    e2_start = split_sections[0] + split_sections[1]
+    e2_end = e2_start + split_sections[2]
+    x[e2_start:e2_end].zero_()
+    x[e2_end - 1, N - 1] = -87.5
+    x[M:].fill_(1000.0)
+
+    split_section_tensor = torch.tensor(split_sections, dtype=torch.int64, device="cuda")
+    quantizers = [
+        NVFP4Quantizer(
+            fp4_dtype=te.DType.kFloat4E2M1,
+            rowwise=True,
+            columnwise=True,
+            with_amax_reduction=False,
+            with_rht=True,
+            with_post_rht_amax=True,
+            with_random_sign_mask=True,
+        )
+        for _ in split_sections
+    ]
+    grouped_quantizer = quantizers[0].copy()
+    grouped_quantizer.optimize_for_gemm = optimize_for_gemm
+
+    x_qx_ref, x_sx_ref, x_amax_row_ref, x_qx_t_ref, x_sx_t_ref, x_amax_col_ref = (
+        reference_group_quantize(x[:M], quantizers, split_sections, True, True)
+    )
+    outputs = fused_grouped_quantize(
+        x, split_section_tensor, grouped_quantizer
+    ).split_into_quantized_tensors()
+
+    for i, m_i in enumerate(split_sections):
+        if m_i == 0:
+            continue
+        torch.testing.assert_close(outputs[i]._amax_rowwise, x_amax_row_ref[i], atol=0.0, rtol=0.0)
+        torch.testing.assert_close(
+            outputs[i]._amax_columnwise, x_amax_col_ref[i], atol=0.0, rtol=0.0
+        )
+        torch.testing.assert_close(
+            outputs[i]._rowwise_data.view(torch.uint8), x_qx_ref[i], atol=0.0, rtol=0.0
+        )
+        torch.testing.assert_close(
+            outputs[i]._columnwise_data.view(torch.uint8), x_qx_t_ref[i], atol=0.0, rtol=0.0
+        )
+        sx_ref = x_sx_ref[i].clone()
+        sx_t_ref = x_sx_t_ref[i].clone()
+        if optimize_for_gemm:
+            sx_ref = swizzle_nvfp4_scale(m_i, N, sx_ref, columnwise=False)
+            sx_t_ref = swizzle_nvfp4_scale(m_i, N, sx_t_ref, columnwise=True)
+        torch.testing.assert_close(outputs[i]._rowwise_scale_inv, sx_ref, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(outputs[i]._columnwise_scale_inv, sx_t_ref, atol=0.0, rtol=0.0)

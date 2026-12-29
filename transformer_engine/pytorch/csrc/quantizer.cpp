@@ -1933,7 +1933,13 @@ NVFP4Quantizer::ShapeAlignment NVFP4Quantizer::rht_cast_fusion_alignment(
   if (disabled || !supported_arch) {
     return std::nullopt;
   }
-  return std::pair<size_t, size_t>{for_grouped_kernel ? 128 : 64, 128};
+  if (for_grouped_kernel) {
+    return std::pair<size_t, size_t>{128, 128};
+  }
+  if (sm_arch >= 100 && sm_arch <= 110) {
+    return std::pair<size_t, size_t>{64, 64};
+  }
+  return std::pair<size_t, size_t>{64, 128};
 }
 
 NVFP4Quantizer::ShapeAlignment NVFP4Quantizer::get_2d_swizzle_fusion_alignment(int sm_arch) {

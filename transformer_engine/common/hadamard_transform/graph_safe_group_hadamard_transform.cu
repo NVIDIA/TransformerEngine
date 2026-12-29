@@ -60,29 +60,20 @@ template <typename IType, int kHadamardDimension, int BUFF_DIM_Y, int BUFF_DIM_X
           bool kReturnPreRhtAmax, bool kReturnIdentityAmax, bool kReturnTransposedAmax>
 __device__ __forceinline__ void ComputeKernel(uint32_t b_frag_i[4], uint32_t b_frag_t[4],
                                               IType* in_sh_ptr, int swizzle_idx,
-                                              uint32_t& local_pre_rht_amax_reg,
-                                              uint32_t& local_amax_reg,
-                                              uint32_t& local_amax_t_reg) {
+                                              uint32_t& local_pre_rht_amax_reg, float& local_amax,
+                                              float& local_amax_t) {
   uint32_t a_frag[4];  // A matrix fragment
-  uint32_t c_frag[4];  // Result fragment
 
-  uint32_t temp_amax_reg;
-  uint32_t temp_amax_t_reg;
-
-  if (kReturnIdentityAmax) {
+  if constexpr (kReturnIdentityAmax) {
     ldmatrix_x4_m8n8_shared_b16<false>(a_frag[0], a_frag[1], a_frag[2], a_frag[3],
                                        reinterpret_cast<uint4*>(in_sh_ptr) + swizzle_idx);
 
-    mma_m16_n16_k16_b16_b16_b16_noacc<kReturnIdentityAmax>(
-        a_frag[0], a_frag[1], a_frag[2], a_frag[3], b_frag_i[0], b_frag_i[1], b_frag_i[2],
-        b_frag_i[3], c_frag[0], c_frag[1], c_frag[2], c_frag[3], temp_amax_reg);
-    asm volatile("max.xorsign.abs.bf16x2 %0, %1, %2;\n\t"
-                 : "=r"(local_amax_reg)
-                 : "r"(local_amax_reg), "r"(temp_amax_reg));
+    mma_m16_n16_k16_bf16_amax_f32(a_frag[0], a_frag[1], a_frag[2], a_frag[3], b_frag_i[0],
+                                  b_frag_i[1], b_frag_i[2], b_frag_i[3], local_amax);
   }
 
-  if (kReturnTransposedAmax) {
-    if (!kReturnIdentityAmax) {
+  if constexpr (kReturnTransposedAmax) {
+    if constexpr (!kReturnIdentityAmax) {
       ldmatrix_x4_m8n8_shared_b16<true>(a_frag[0], a_frag[1], a_frag[2], a_frag[3],
                                         reinterpret_cast<uint4*>(in_sh_ptr) + swizzle_idx);
     } else {
@@ -92,16 +83,12 @@ __device__ __forceinline__ void ComputeKernel(uint32_t b_frag_i[4], uint32_t b_f
       matrix_transpose_m8_n8_b16_inplace(a_frag[3]);
     }
 
-    mma_m16_n16_k16_b16_b16_b16_noacc<kReturnTransposedAmax>(
-        a_frag[0], a_frag[2], a_frag[1], a_frag[3], b_frag_t[0], b_frag_t[1], b_frag_t[2],
-        b_frag_t[3], c_frag[0], c_frag[1], c_frag[2], c_frag[3], temp_amax_t_reg);
-    asm volatile("max.xorsign.abs.bf16x2 %0, %1, %2;\n\t"
-                 : "=r"(local_amax_t_reg)
-                 : "r"(local_amax_t_reg), "r"(temp_amax_t_reg));
+    mma_m16_n16_k16_bf16_amax_f32(a_frag[0], a_frag[2], a_frag[1], a_frag[3], b_frag_t[0],
+                                  b_frag_t[1], b_frag_t[2], b_frag_t[3], local_amax_t);
   }
 
-  if (kReturnPreRhtAmax) {
-    if (!kReturnIdentityAmax && !kReturnTransposedAmax) {
+  if constexpr (kReturnPreRhtAmax) {
+    if constexpr (!kReturnIdentityAmax && !kReturnTransposedAmax) {
       ldmatrix_x4_m8n8_shared_b16<false>(a_frag[0], a_frag[1], a_frag[2], a_frag[3],
                                          reinterpret_cast<uint4*>(in_sh_ptr) + swizzle_idx);
     }
@@ -118,6 +105,12 @@ __device__ __forceinline__ void ComputeKernel(uint32_t b_frag_i[4], uint32_t b_f
     asm volatile("max.xorsign.abs.bf16x2 %0, %1, %2;\n\t"
                  : "=r"(local_pre_rht_amax_reg)
                  : "r"(a_frag[0]), "r"(local_pre_rht_amax_reg));
+  }
+}
+
+__device__ __forceinline__ void guarded_atomic_max_float(float* ptr, float val) {
+  if (val > *ptr) {
+    atomicMaxFloat(ptr, val);
   }
 }
 
@@ -159,29 +152,29 @@ __device__ __forceinline__ void ReduceMax(const float pre_rht_amax, const float 
   __syncthreads();
   constexpr int kNumWarpsPow2 = NextPowerOf2<kNumWarps>();
   if (warpid == 0) {
-    if (kReturnIdentityAmax) {
+    if constexpr (kReturnIdentityAmax) {
       float identity_accum = local_rank < kNumWarps ? staging_for_identity[local_rank] : 0.0f;
       identity_accum = warp_reduce_max<kNumWarpsPow2>(identity_accum);
       if (local_rank == 0) {
-        atomicMaxFloat(output_identity_amax_ptr, identity_accum);
+        guarded_atomic_max_float(output_identity_amax_ptr, identity_accum);
       }
     }
   }
   if (warpid == 1) {
-    if (kReturnTransposedAmax) {
+    if constexpr (kReturnTransposedAmax) {
       float transpose_accum = local_rank < kNumWarps ? staging_for_transpose[local_rank] : 0.0f;
       transpose_accum = warp_reduce_max<kNumWarpsPow2>(transpose_accum);
       if (local_rank == 0) {
-        atomicMaxFloat(output_transpose_amax_ptr, transpose_accum);
+        guarded_atomic_max_float(output_transpose_amax_ptr, transpose_accum);
       }
     }
   }
   if (warpid == 2) {
-    if (kReturnPreRhtAmax) {
+    if constexpr (kReturnPreRhtAmax) {
       float pre_rht_accum = local_rank < kNumWarps ? staging_for_pre_rht[local_rank] : 0.0f;
       pre_rht_accum = warp_reduce_max<kNumWarpsPow2>(pre_rht_accum);
       if (local_rank == 0) {
-        atomicMaxFloat(output_pre_rht_amax_ptr, pre_rht_accum);
+        guarded_atomic_max_float(output_pre_rht_amax_ptr, pre_rht_accum);
       }
     }
   }
@@ -223,12 +216,14 @@ __global__ void GraphSafeMultiAmaxMemcpyD2DKernelPreRHT(const size_t num_tensors
 template <typename IType, int kHadamardDimension, int CHUNK_DIM_Y, int CHUNK_DIM_X, int BUFF_DIM_Y,
           int BUFF_DIM_X, int THREADS_PER_CHUNK, int THREADS_PER_Y, bool kReturnPreRhtAmax,
           bool kReturnIdentityAmax, bool kReturnTransposedAmax>
-__global__ void GraphSafeGroupHadamardAmaxTmaKernel(
-    const __grid_constant__ CUtensorMap tensor_map_input, uint16_t random_sign_mask,
-    uint16_t random_sign_mask_t, const ShapeRepresentation shape_rep, const size_t num_tensors,
-    const size_t first_logical_dim, const size_t last_logical_dim,
-    const int64_t* const __restrict__ offsets_ptr, const int64_t* const __restrict__ first_dims_ptr,
-    float* const __restrict__ amax_rowwise_ptr, float* const __restrict__ amax_colwise_ptr) {
+__launch_bounds__(THREADS_PER_CHUNK* THREADS_PER_Y, 12) __global__
+    void GraphSafeGroupHadamardAmaxTmaKernel(
+        const __grid_constant__ CUtensorMap tensor_map_input, uint16_t random_sign_mask,
+        uint16_t random_sign_mask_t, const ShapeRepresentation shape_rep, const size_t num_tensors,
+        const size_t first_logical_dim, const size_t last_logical_dim,
+        const int64_t* const __restrict__ offsets_ptr,
+        const int64_t* const __restrict__ first_dims_ptr,
+        float* const __restrict__ amax_rowwise_ptr, float* const __restrict__ amax_colwise_ptr) {
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 
   float* output_pre_rht_amax_ptr;
@@ -301,12 +296,10 @@ __global__ void GraphSafeGroupHadamardAmaxTmaKernel(
   get_hadamard_matrix_fragment<kReturnIdentityAmax, kReturnTransposedAmax, false, false>(
       had_frag_i, random_sign_mask, had_frag_t, random_sign_mask_t);
 
-  float local_pre_rht_amax = 0.0;
-  float local_amax = 0.0;
-  float local_amax_t = 0.0;
-  uint32_t local_pre_rht_amax_reg = *reinterpret_cast<uint32_t*>(&local_pre_rht_amax);
-  uint32_t local_amax_reg = *reinterpret_cast<uint32_t*>(&local_amax);
-  uint32_t local_amax_t_reg = *reinterpret_cast<uint32_t*>(&local_amax_t);
+  float local_pre_rht_amax = 0.0f;
+  float local_amax = 0.0f;
+  float local_amax_t = 0.0f;
+  uint32_t local_pre_rht_amax_reg = 0;
 
   const int warp_id = threadIdx.x / kThreadsPerWarp;
   const int local_rank = threadIdx.x % kThreadsPerWarp;
@@ -356,14 +349,16 @@ __global__ void GraphSafeGroupHadamardAmaxTmaKernel(
               had_frag_i, had_frag_t,
               in_sh_ptr + in_row_offset +
                   (compute_stage_x * kHadamardDimension * (THREADS_PER_CHUNK / kThreadsPerWarp)),
-              swizzle_idx, local_pre_rht_amax_reg, local_amax_reg, local_amax_t_reg);
+              swizzle_idx, local_pre_rht_amax_reg, local_amax, local_amax_t);
         }
       }
-      // Ensure all threads have finished their computation before new data over-writes the shared
-      // memory.
-      __syncthreads();
-      // Ensure generic shared-memory accesses are visible before the next TMA write.
-      ptx::fence_proxy_async_shared_cta();
+      if (next_stage < STAGES_X * STAGES_Y) {
+        // Ensure all threads have finished their computation before new data over-writes the shared
+        // memory.
+        __syncthreads();
+        // Ensure generic shared-memory accesses are visible before the next TMA write.
+        ptx::fence_proxy_async_shared_cta();
+      }
     }
   }
 
@@ -373,10 +368,10 @@ __global__ void GraphSafeGroupHadamardAmaxTmaKernel(
     unpack_max_of_packed_bf16(local_pre_rht_amax_reg, local_pre_rht_amax);
   }
   if constexpr (kReturnIdentityAmax) {
-    unpack_max_of_packed_bf16(local_amax_reg, local_amax);
+    local_amax = __bfloat162float(__float2bfloat16_rn(local_amax));
   }
   if constexpr (kReturnTransposedAmax) {
-    unpack_max_of_packed_bf16(local_amax_t_reg, local_amax_t);
+    local_amax_t = __bfloat162float(__float2bfloat16_rn(local_amax_t));
   }
 
   ReduceMax<kNumWarps, kReturnPreRhtAmax, kReturnIdentityAmax, kReturnTransposedAmax>(

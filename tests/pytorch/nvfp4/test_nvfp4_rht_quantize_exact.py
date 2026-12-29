@@ -317,3 +317,153 @@ def test_nvfp4_quantization_noncontiguous_inputs(
         use_cpp_allocator=use_cpp_allocator,
         with_random_sign_mask=with_random_sign_mask,
     )
+
+
+@pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
+@pytest.mark.parametrize(
+    "M, N",
+    [
+        (64, 64),
+        (64, 192),
+        (128, 192),
+        (256, 320),
+        (256, 61760),
+    ],
+)
+@pytest.mark.parametrize("quantize_mode", ["rowwise_only", "both_directions", "columnwise_only"])
+@pytest.mark.parametrize(
+    "with_random_sign_mask", [True, False], ids=["with_random_sign_mask", "no_random_sign_mask"]
+)
+def test_rht_cast_fusion_64_aligned_columns(
+    M: int,
+    N: int,
+    quantize_mode: str,
+    with_random_sign_mask: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-tensor RHT cast-fusion supports 64-aligned columns (cols % 128 != 0) on SM100-110."""
+    return_rowwise = quantize_mode in ("rowwise_only", "both_directions")
+    return_transpose = quantize_mode in ("columnwise_only", "both_directions")
+
+    check_quantization_nvfp4_versus_reference(
+        x_dtype=torch.bfloat16,
+        M=M,
+        N=N,
+        contiguous=True,
+        return_rowwise=return_rowwise,
+        return_transpose=return_transpose,
+        use_cpp_allocator=True,
+        with_random_sign_mask=with_random_sign_mask,
+    )
+
+    torch.manual_seed(0)
+    x = torch.randn((M, N), dtype=torch.bfloat16, device="cuda")
+
+    def make_quantizer() -> NVFP4Quantizer:
+        return NVFP4Quantizer(
+            fp4_dtype=te.DType.kFloat4E2M1,
+            rowwise=return_rowwise,
+            columnwise=return_transpose,
+            with_amax_reduction=False,
+            with_rht=True,
+            with_post_rht_amax=True,
+            with_random_sign_mask=with_random_sign_mask,
+        )
+
+    monkeypatch.delenv("NVTE_NVFP4_DISABLE_RHT_CAST_FUSION", raising=False)
+    fused = make_quantizer()(x)
+
+    if (10, 0) <= torch.cuda.get_device_capability() <= (11, 0) and (M, N) == (128, 192):
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+            make_quantizer()(x)
+        names = [event.name for event in prof.events()]
+        assert any("row_col_rht_gemm_device" in name for name in names), (
+            "Expected fused row_col_rht_gemm_device for 64-aligned columns on SM100-110, "
+            f"got kernels: {names}"
+        )
+
+    monkeypatch.setenv("NVTE_NVFP4_DISABLE_RHT_CAST_FUSION", "1")
+    unfused = make_quantizer()(x)
+
+    if return_rowwise:
+        torch.testing.assert_close(fused._amax_rowwise, unfused._amax_rowwise, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(
+            fused._rowwise_data.view(torch.uint8),
+            unfused._rowwise_data.view(torch.uint8),
+            atol=0.0,
+            rtol=0.0,
+        )
+        torch.testing.assert_close(
+            fused._rowwise_scale_inv[:M, : N // 16],
+            unfused._rowwise_scale_inv[:M, : N // 16],
+            atol=0.0,
+            rtol=0.0,
+        )
+    if return_transpose:
+        torch.testing.assert_close(
+            fused._amax_columnwise, unfused._amax_columnwise, atol=0.0, rtol=0.0
+        )
+        torch.testing.assert_close(
+            fused._columnwise_data.view(torch.uint8),
+            unfused._columnwise_data.view(torch.uint8),
+            atol=0.0,
+            rtol=0.0,
+        )
+        torch.testing.assert_close(
+            fused._columnwise_scale_inv[:N, : M // 16],
+            unfused._columnwise_scale_inv[:N, : M // 16],
+            atol=0.0,
+            rtol=0.0,
+        )
+
+
+@pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
+@pytest.mark.parametrize("pattern", ["zeros", "negative", "corner_outlier", "tail_outlier"])
+@pytest.mark.parametrize("M, N", [(192, 192), (256, 5120), (256, 61760)])
+def test_rht_amax_edge_cases(pattern: str, M: int, N: int) -> None:
+    """Verify native-MMA HadamardAmaxTmaKernel with guarded atomics on edge-case distributions."""
+    device = "cuda"
+    if pattern == "zeros":
+        x = torch.zeros((M, N), dtype=torch.bfloat16, device=device)
+    elif pattern == "negative":
+        torch.manual_seed(7)
+        x = -torch.rand((M, N), dtype=torch.bfloat16, device=device) - 0.125
+    elif pattern == "corner_outlier":
+        x = torch.zeros((M, N), dtype=torch.bfloat16, device=device)
+        x[0, 0] = 123.5
+    else:
+        x = torch.zeros((M, N), dtype=torch.bfloat16, device=device)
+        x[M - 1, N - 1] = -97.25
+
+    quantizer = NVFP4Quantizer(
+        fp4_dtype=te.DType.kFloat4E2M1,
+        rowwise=True,
+        columnwise=True,
+        with_amax_reduction=False,
+        with_rht=True,
+        with_post_rht_amax=True,
+        with_random_sign_mask=True,
+    )
+    out = quantizer(x)
+
+    ref_quantizer = NVFP4QuantizerRef(
+        dtype=reference_utils.Fp4Formats.E2M1,
+        rowwise=True,
+        columnwise=True,
+        pow_2_scales=False,
+        eps=0.0,
+        quant_tile_shape=(1, 16),
+        with_rht=True,
+        with_random_sign_mask=True,
+    )
+    ref_out = ref_quantizer.quantize(x)
+    ref_col_amax = (
+        torch.max(torch.abs(ref_quantizer._apply_rht(x.t().contiguous()))).to(torch.float32).view(1)
+    )
+
+    torch.testing.assert_close(
+        out._amax_rowwise.reshape(-1), ref_out.global_amax_row.reshape(-1), atol=0.0, rtol=0.0
+    )
+    torch.testing.assert_close(
+        out._amax_columnwise.reshape(-1), ref_col_amax.reshape(-1), atol=0.0, rtol=0.0
+    )
