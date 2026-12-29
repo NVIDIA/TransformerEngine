@@ -51,6 +51,15 @@ def _launch_grouped_dbias(
     hidden = dy.shape[1]
     num_groups = dbias.shape[0]
 
+    if dy.stride(1) != 1:
+        dy = dy.contiguous()
+    offsets = offsets.contiguous()
+    assert dbias.is_contiguous(), "_launch_grouped_dbias: dbias must be contiguous"
+    if has_scales:
+        scales = scales.contiguous()
+        bias = bias.contiguous()
+        assert dscales.is_contiguous(), "_launch_grouped_dbias: dscales must be contiguous"
+
     # Triton requires real pointers; reuse dy as a harmless dummy when unused.
     scales_arg = scales if has_scales else dy
     bias_arg = bias if has_scales else dy
@@ -65,6 +74,7 @@ def _launch_grouped_dbias(
         bias_arg,
         dscales_arg,
         hidden,
+        dy.stride(0),
         HAS_SCALES=has_scales,
         N_ROW_SPLITS=N_ROW_SPLITS,
         BLOCK_M=BLOCK_M,
