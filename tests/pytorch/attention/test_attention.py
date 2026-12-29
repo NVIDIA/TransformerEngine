@@ -14,6 +14,7 @@ import copy
 from dataclasses import replace
 from typing import Any, Dict, List, NamedTuple, Tuple, Union
 from unittest.mock import Mock
+import weakref
 
 from packaging.version import Version as PkgVersion
 import pytest
@@ -35,6 +36,7 @@ from transformer_engine.pytorch.attention.dot_product_attention import (
     _attention_backends,
 )
 import transformer_engine.pytorch.attention.dot_product_attention.utils as dpa_utils
+from transformer_engine.pytorch.attention.dot_product_attention import softmax
 from transformer_engine.pytorch.attention.dot_product_attention.utils import (
     AttentionParams,
     FlashAttentionUtils,
@@ -137,6 +139,107 @@ def reset_global_fp8_state():
     FP8GlobalStateManager.reset()
     if _NEEDS_GC_WORKAROUND and torch.cuda.memory_allocated() > _gc_budget_bytes():
         gc.collect()
+
+
+@pytest.fixture
+def small_causal_mask_cache(monkeypatch):
+    """Isolate the cache and exercise eviction with small allocations."""
+    softmax._default_causal_mask.clear()
+    monkeypatch.setattr(softmax, "_DEFAULT_CAUSAL_MASK_CACHE_BYTES", 1024)
+    monkeypatch.setattr(softmax, "_DEFAULT_CAUSAL_MASK_CACHE_ENTRIES", 3)
+    yield
+    softmax._default_causal_mask.clear()
+
+
+def test_default_causal_mask_cache_bounded(small_causal_mask_cache):
+    # Touch the first mask again so it survives the next eviction.
+    first = softmax._get_default_causal_mask("causal", 16, 16)
+    second = weakref.ref(softmax._get_default_causal_mask("causal", 17, 17))
+    third = softmax._get_default_causal_mask("causal", 18, 18)
+    assert softmax._get_default_causal_mask("causal", 16, 16) is first
+    fourth = softmax._get_default_causal_mask("causal", 19, 19)
+
+    cached = list(softmax._default_causal_mask.values())
+    assert len(cached) == 3
+    assert sum(mask.numel() * mask.element_size() for mask in cached) <= 1024
+    assert any(mask is first for mask in cached)
+    assert second() is None
+    assert any(mask is third for mask in cached)
+    assert any(mask is fourth for mask in cached)
+
+    # Oversize masks are still computed correctly and do not displace the cache.
+    large = softmax._get_default_causal_mask("causal", 33, 33)
+    index = torch.arange(33, device=large.device)
+    torch.testing.assert_close(large, index[None, :] > index[:, None])
+    assert softmax._get_default_causal_mask("causal", 33, 33) is not large
+    assert softmax._get_default_causal_mask("causal", 16, 16) is first
+
+
+def test_default_causal_mask_cache_entry_bound(small_causal_mask_cache):
+    for size in range(1, 10):
+        softmax._get_default_causal_mask("causal", size, size)
+    assert len(softmax._default_causal_mask) <= 3
+
+
+@pytest.mark.parametrize("mask_type", ["causal", "causal_bottom_right"])
+def test_default_causal_mask_values_after_eviction(small_causal_mask_cache, mask_type):
+    device = torch.device("cuda", torch.cuda.current_device())
+    for sq, sk in [(5, 7), (8, 10), (11, 13), (14, 16), (5, 7)]:
+        mask = softmax._get_default_causal_mask(mask_type, sq, sk, device)
+        offset = sk - sq if mask_type == "causal_bottom_right" else 0
+        q = torch.arange(sq, device=device)
+        k = torch.arange(sk, device=device)
+        torch.testing.assert_close(mask, k[None, :] > q[:, None] + offset)
+
+
+def test_default_causal_mask_cache_stream_and_inference(small_causal_mask_cache):
+    device = torch.device("cuda", torch.cuda.current_device())
+    with torch.inference_mode():
+        inference_mask = softmax._get_default_causal_mask("causal", 8, 8, device)
+    train_mask = softmax._get_default_causal_mask("causal", 8, 8, device)
+    assert not train_mask.is_inference()
+    assert inference_mask is not train_mask
+    torch.testing.assert_close(inference_mask, train_mask)
+
+    # A different stream should own its own mask allocation.
+    stream = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(stream):
+        other_mask = softmax._get_default_causal_mask("causal", 8, 8, device)
+        assert softmax._get_default_causal_mask("causal", 8, 8, device) is other_mask
+    torch.cuda.current_stream(device).wait_stream(stream)
+    assert other_mask is not train_mask
+    torch.testing.assert_close(other_mask, train_mask)
+
+
+def test_default_causal_mask_cache_capture(small_causal_mask_cache):
+    device = torch.device("cuda", torch.cuda.current_device())
+    softmax._get_default_causal_mask("causal", 8, 8, device)
+    index = torch.arange(8, device=device)
+    expected = index[None, :] > index[:, None]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = softmax._get_default_causal_mask("causal", 8, 8, device).clone()
+
+    # Evict the eager allocation while the graph remains live.
+    for size in range(9, 17):
+        softmax._get_default_causal_mask("causal", size, size, device)
+    graph.replay()
+    torch.testing.assert_close(result, expected)
+
+
+def test_default_causal_mask_cache_compile(small_causal_mask_cache):
+    device = torch.device("cuda", torch.cuda.current_device())
+
+    def make_mask(inp):
+        return softmax._get_default_causal_mask("causal", inp.size(0), inp.size(1), inp.device)
+
+    compiled = torch.compile(make_mask, backend="eager", fullgraph=True)
+    for sq, sk in [(4, 6), (5, 7)]:
+        inp = torch.empty(sq, sk, device=device)
+        q = torch.arange(sq, device=device)
+        k = torch.arange(sk, device=device)
+        torch.testing.assert_close(compiled(inp), k[None, :] > q[:, None])
+    assert not softmax._default_causal_mask
 
 
 @pytest.mark.parametrize(
