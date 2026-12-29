@@ -4,13 +4,18 @@
 
 """PyTorch wrapper functions for Permutation Triton kernels."""
 
-from typing import Union
+import os
+from typing import Optional, Union
 
 import torch
 import triton
+from triton.runtime.autotuner import Autotuner
 
 from transformer_engine.pytorch.device import te_device_type
 from transformer_engine.common.triton.permutation import (
+    _PERMUTATION_AUTOTUNE_BLOCK_SIZES,
+    permutation_autotune_config,
+    permutation_block_size,
     _row_id_map_pass_1_kernel,
     _row_id_map_pass_2_kernel,
     _row_id_map_pass_3_kernel,
@@ -20,6 +25,51 @@ from transformer_engine.common.triton.permutation import (
     _make_chunk_sort_map_kernel,
     _sort_chunks_by_map_kernel,
 )
+
+
+_BLOCK_SIZE_ENV = "NVTE_PERMUTATION_BLOCK_SIZE"
+
+
+def _fixed_block_size(
+    kernel: str,
+    hidden_size: int,
+    permute_probs: bool = False,
+    merging_probs: bool = False,
+) -> Optional[int]:
+    """The ``BLOCK_SIZE`` requested by ``NVTE_PERMUTATION_BLOCK_SIZE``, or None to autotune.
+
+    ``NVTE_PERMUTATION_BLOCK_SIZE``:
+      * unset, empty or ``autotune`` (default): Triton autotunes the tile at the first call of
+        every process (per kernel variant and hidden size).
+      * ``heuristic``: the tile of ``permutation_block_size`` (a rule on the shape), identical in
+        every process and run.
+      * one of the autotune tiles (64 ... 4096): that tile for every permutation kernel.
+    """
+    mode = os.getenv(_BLOCK_SIZE_ENV, "").strip().lower()
+    if mode in ("", "autotune"):
+        return None
+    if mode == "heuristic":
+        return permutation_block_size(
+            kernel, hidden_size, permute_probs=permute_probs, merging_probs=merging_probs
+        )
+    block_size = int(mode) if mode.isdigit() else None
+    if block_size not in _PERMUTATION_AUTOTUNE_BLOCK_SIZES:
+        raise ValueError(
+            f"{_BLOCK_SIZE_ENV}={mode!r}: expected 'autotune' (default), 'heuristic' or one of"
+            f" {_PERMUTATION_AUTOTUNE_BLOCK_SIZES}"
+        )
+    return block_size
+
+
+def _launch(kernel, grid, block_size: Optional[int], *args, **kwargs):
+    """Launch a permutation kernel: autotuned when ``block_size`` is None, else with the
+    autotune config of that tile (no autotuning, no benchmarking)."""
+    if block_size is None:
+        kernel[grid](*args, **kwargs)
+        return
+    config_kwargs = permutation_autotune_config(block_size).all_kwargs()
+    jit_fn = kernel.fn if isinstance(kernel, Autotuner) else kernel
+    jit_fn[grid](*args, **kwargs, **config_kwargs)
 
 
 def make_row_id_map(
@@ -181,7 +231,11 @@ def permute_with_mask_map(
     )
     # pylint: disable=unnecessary-lambda-assignment
     grid = lambda META: (num_tokens, triton.cdiv(hidden_size, META["BLOCK_SIZE"]))
-    _permute_kernel[grid](
+    block_size = _fixed_block_size("permute", hidden_size, permute_probs=probs is not None)
+    _launch(
+        _permute_kernel,
+        grid,
+        block_size,
         inp,
         row_id_map,
         probs,
@@ -219,6 +273,24 @@ def permute_with_mask_map(
     return output, permuted_scale, permuted_probs
 
 
+def check_unpermute_residual(
+    inp: torch.Tensor, residual: torch.Tensor, num_tokens: int, hidden_size: int
+):
+    """Raise ValueError unless ``residual`` can be added to the unpermuted output of ``inp``: shape
+    ``[num_tokens, hidden_size]``, the dtype and the device of ``inp``."""
+    if residual.shape != (num_tokens, hidden_size):
+        raise ValueError(
+            f"residual has shape {tuple(residual.shape)}, expected"
+            f" {(num_tokens, hidden_size)} (the unpermuted output)"
+        )
+    if residual.dtype != inp.dtype:
+        raise ValueError(
+            f"residual has dtype {residual.dtype}, expected the input dtype {inp.dtype}"
+        )
+    if residual.device != inp.device:
+        raise ValueError(f"residual is on {residual.device}, expected {inp.device}")
+
+
 def unpermute_with_mask_map(
     inp: torch.Tensor,
     row_id_map: torch.Tensor,
@@ -228,6 +300,7 @@ def unpermute_with_mask_map(
     num_tokens: int,
     num_experts: int,
     hidden_size: int,
+    residual: Optional[torch.Tensor] = None,
 ):
     """
     Unpermute the input tensor based on the row_id_map.
@@ -252,7 +325,14 @@ def unpermute_with_mask_map(
         Number of experts in the permuted tensor.
     hidden_size : int
         Hidden size of the permuted tensor.
+    residual : torch.Tensor, default = None
+        Tensor of shape `[num_tokens, hidden_size]` with the dtype of `inp`. If it is not None,
+        the output is `residual + unpermuted`, bitwise equal to adding the residual to the
+        unpermuted output in a separate operation: each unpermuted row is rounded to the data
+        type, then added to the residual in fp32 and rounded again.
     """
+    if residual is not None:
+        check_unpermute_residual(inp, residual, num_tokens, hidden_size)
     output = torch.empty((num_tokens, hidden_size), dtype=inp.dtype, device=te_device_type())
     if permuted_probs is not None:
         unpermuted_probs = torch.empty(
@@ -262,7 +342,16 @@ def unpermute_with_mask_map(
         unpermuted_probs = None
     # pylint: disable=unnecessary-lambda-assignment
     grid = lambda META: (num_tokens, triton.cdiv(hidden_size, META["BLOCK_SIZE"]))
-    _unpermute_kernel[grid](
+    block_size = _fixed_block_size(
+        "unpermute",
+        hidden_size,
+        permute_probs=permuted_probs is not None,
+        merging_probs=merging_probs is not None,
+    )
+    _launch(
+        _unpermute_kernel,
+        grid,
+        block_size,
         inp,
         row_id_map,
         merging_probs,
@@ -272,6 +361,7 @@ def unpermute_with_mask_map(
         # These are unused in unpermute but maintain consistent interface.
         output,  # output_buf_ptr (unused, passed for signature consistency)
         unpermuted_probs,  # unpermuted_probs_buf_ptr (unused, passed for signature consistency)
+        residual,
         row_id_map.stride(0),
         row_id_map.stride(1),
         inp.stride(0),
@@ -283,6 +373,8 @@ def unpermute_with_mask_map(
         permuted_probs.stride(0) if permuted_probs is not None else None,
         unpermuted_probs.stride(0) if unpermuted_probs is not None else None,
         unpermuted_probs.stride(1) if unpermuted_probs is not None else None,
+        residual.stride(0) if residual is not None else None,
+        residual.stride(1) if residual is not None else None,
         output,
         unpermuted_probs,
         num_experts,
@@ -291,6 +383,7 @@ def unpermute_with_mask_map(
         WITH_MERGING_PROBS=merging_probs is not None,
         PERMUTE_PROBS=permuted_probs is not None,
         FUSION_UNPAD=pad_offsets is not None,
+        WITH_RESIDUAL=residual is not None,
     )
     return output, unpermuted_probs
 
@@ -342,7 +435,11 @@ def unpermute_with_mask_map_bwd_with_merging_probs(
         (num_tokens, num_experts), dtype=merging_probs.dtype, device=te_device_type()
     )
     grid = (num_tokens,)
-    _unpermute_bwd_with_merging_probs_kernel[grid](
+    block_size = _fixed_block_size("unpermute_bwd_with_merging_probs", hidden_size)
+    _launch(
+        _unpermute_bwd_with_merging_probs_kernel,
+        grid,
+        block_size,
         fwd_output_grad,
         fwd_input,
         merging_probs,
@@ -435,7 +532,11 @@ def sort_chunks_by_map(
         permuted_probs = None
     # pylint: disable=unnecessary-lambda-assignment
     grid = lambda META: (num_tokens, triton.cdiv(hidden_size, META["BLOCK_SIZE"]))
-    _sort_chunks_by_map_kernel[grid](
+    block_size = _fixed_block_size("sort_chunks", hidden_size, permute_probs=probs is not None)
+    _launch(
+        _sort_chunks_by_map_kernel,
+        grid,
+        block_size,
         inp,
         row_id_map,
         probs,
