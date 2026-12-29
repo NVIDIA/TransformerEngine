@@ -330,6 +330,72 @@ def _quantize_unquantized_weights(
     return out
 
 
+def _materialize_single_grouped(
+    weights: Any,
+    *,
+    for_backward: bool,
+    label: str,
+) -> Any:
+    """Materialize a distributed single grouped weight and verify a single tensor is returned."""
+    materialize = (
+        materialize_weight_for_backward if for_backward else materialize_weight_for_forward
+    )
+    gathered = materialize(weights)
+    if len(gathered) != 1:
+        raise RuntimeError(
+            f"{label} distributed single grouped weight materialized {len(gathered)} tensors, "
+            "but expected 1 GroupedTensor."
+        )
+    return gathered[0]
+
+
+def _prepare_single_grouped_weight(
+    weight: Any,
+    quantizer: Quantizer,
+    num_groups: int,
+    *,
+    rowwise: bool,
+    columnwise: bool,
+    use_dense_single_group: bool,
+    expected_shape: Optional[tuple[int, int]] = None,
+    label: str,
+) -> GroupedTensor:
+    """Validate and (when unquantized) quantize a single GroupedTensor weight."""
+    if not isinstance(weight, GroupedTensor):
+        raise RuntimeError(
+            f"{label} expected GroupedTensor weight with single_grouped_weight=True."
+        )
+    if weight.num_tensors != num_groups:
+        raise RuntimeError(
+            f"{label} materialized single grouped weight with {weight.num_tensors} tensors, "
+            f"but expected {num_groups}."
+        )
+    if expected_shape is not None:
+        expected_logical = (num_groups * expected_shape[0], expected_shape[1])
+        if tuple(weight.logical_shape) != expected_logical:
+            raise RuntimeError(
+                f"{label} materialized single grouped weight of logical shape "
+                f"{tuple(weight.logical_shape)}, but expected {expected_logical}."
+            )
+    if weight.quantizer is not None:
+        # Only add usages, never drop. The same weight may be used in multiple steps.
+        weight.quantizer.set_usage(
+            rowwise=True if rowwise else None,
+            columnwise=True if columnwise else None,
+        )
+        return weight
+    if weight.rowwise_data is None:
+        raise RuntimeError(f"{label} grouped weight has no rowwise_data to quantize.")
+    quantizer.set_usage(rowwise=rowwise, columnwise=columnwise)
+    return _group_quantize_for_grouped_mlp(
+        weight.rowwise_data.view(weight.logical_shape),
+        quantizer,
+        num_groups,
+        None,
+        use_dense_single_group=use_dense_single_group,
+    )
+
+
 def _nvfp4_amax(
     tensors: GroupedTensor | Iterable[NVFP4TensorStorage],
     *,
@@ -1450,10 +1516,6 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
             raise RuntimeError(
                 "FC1/FC2 must both use distributed weights or both use plain weights."
             )
-        if fc1_is_dist and (fc1_op.single_grouped_weight or fc2_op.single_grouped_weight):
-            raise RuntimeError(
-                "Distributed-weight fused grouped-MLP requires single_grouped_weight=False."
-            )
 
         device = fc1_weight_param.device
         dtype = maybe_autocast_dtype(default_dtype=fc1_weight_param.dtype)
@@ -1570,30 +1632,24 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         #  - single_grouped_weight=False: cute DSL kernel works with discrete weight tensors
         #   as long as host pointers for addresses are packed as contiguous device tensor.
         if fc1_op.single_grouped_weight:
-            if not isinstance(fc1_op.weight, GroupedTensor):
-                raise RuntimeError(
-                    "FC1 expected GroupedTensor weight with single_grouped_weight=True."
-                )
-            if fc1_op.weight.quantizer is not None:
-                # Update param quantizer
-                # Note: Only add usages, never drop. The same weight may be used in multiple steps.
-                fc1_weight_quantizer = fc1_op.weight.quantizer
-                fc1_weight_quantizer.set_usage(
-                    rowwise=True,
-                    columnwise=True if input_requires_grad else None,
-                )
-                grouped_fc1_weight = fc1_op.weight
-            else:
-                if fc1_op.weight.rowwise_data is None:
-                    raise RuntimeError("FC1 grouped weight has no rowwise_data to quantize.")
-                fc1_weight_quantizer.set_usage(rowwise=True, columnwise=input_requires_grad)
-                grouped_fc1_weight = _group_quantize_for_grouped_mlp(
-                    fc1_op.weight.rowwise_data.view(fc1_op.weight.logical_shape),
-                    fc1_weight_quantizer,
-                    num_groups,
-                    None,
-                    use_dense_single_group=use_dense_single_group,
-                )
+            fc1_weights = [fc1_op.weight]
+            fc1_source = (
+                _materialize_single_grouped(fc1_weights, for_backward=False, label="FC1")
+                if fc1_is_dist
+                else fc1_op.weight
+            )
+            grouped_fc1_weight = _prepare_single_grouped_weight(
+                fc1_source,
+                fc1_weight_quantizer,
+                num_groups,
+                rowwise=True,
+                columnwise=input_requires_grad and not fc1_is_dist,
+                use_dense_single_group=use_dense_single_group,
+                expected_shape=fc1_weight_shape if fc1_is_dist else None,
+                label="FC1",
+            )
+            if not fc1_is_dist and grouped_fc1_weight.quantizer is not None:
+                fc1_weight_quantizer = grouped_fc1_weight.quantizer
         else:
             fc1_weights = [getattr(fc1_op, f"weight{idx}") for idx in range(num_groups)]
             fc1_weight_quantizers = _weight_quantizers(fc1_op, num_groups)
@@ -1611,28 +1667,27 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
 
         # Prepare FC2 grouped weight tensor for fused kernels.
         if fc2_op.single_grouped_weight:
-            if not isinstance(fc2_op.weight, GroupedTensor):
-                raise RuntimeError(
-                    "FC2 expected GroupedTensor weight with single_grouped_weight=True."
-                )
-            if fc2_op.weight.quantizer is not None:
-                fc2_weight_quantizer = fc2_op.weight.quantizer
-                fc2_weight_quantizer.set_usage(
-                    rowwise=True,
-                    columnwise=True if requires_grad else None,
-                )
-                grouped_fc2_weight = fc2_op.weight
+            fc2_weights = [fc2_op.weight]
+            # Distributed weights are gathered (and quantized if needed) after the FC1 kernel so
+            # the gather overlaps FC1 compute.
+            if fc2_is_dist:
+                grouped_fc2_weight = fc2_weights
             else:
-                if fc2_op.weight.rowwise_data is None:
-                    raise RuntimeError("FC2 grouped weight has no rowwise_data to quantize.")
-                fc2_weight_quantizer.set_usage(rowwise=True, columnwise=input_requires_grad)
-                grouped_fc2_weight = _group_quantize_for_grouped_mlp(
-                    fc2_op.weight.rowwise_data.view(fc2_op.weight.logical_shape),
+                grouped_fc2_weight = _prepare_single_grouped_weight(
+                    fc2_op.weight,
                     fc2_weight_quantizer,
                     num_groups,
-                    None,
+                    rowwise=True,
+                    columnwise=(
+                        requires_grad
+                        if fc2_op.weight.quantizer is not None
+                        else input_requires_grad
+                    ),
                     use_dense_single_group=use_dense_single_group,
+                    label="FC2",
                 )
+                if grouped_fc2_weight.quantizer is not None:
+                    fc2_weight_quantizer = grouped_fc2_weight.quantizer
         else:
             fc2_weights = [getattr(fc2_op, f"weight{idx}") for idx in range(num_groups)]
             # Distributed weights are gathered (and quantized if needed) after the FC1 kernel so
@@ -2014,14 +2069,28 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
             activation_in = activation_in.view(in_shape[0], fc1_weight_shape[0])
 
         if fc2_is_dist:
-            fc2_weight_quantizers = _weight_quantizers(fc2_op, num_groups)
-            grouped_fc2_weight = _quantize_unquantized_weights(
-                materialize_weight_for_forward(grouped_fc2_weight),
-                fc2_weight_quantizers,
-                rowwise=True,
-                columnwise=False,
-                expected_shape=fc2_weight_shape,
-            )
+            if fc2_op.single_grouped_weight:
+                grouped_fc2_weight = _prepare_single_grouped_weight(
+                    _materialize_single_grouped(
+                        grouped_fc2_weight, for_backward=False, label="FC2"
+                    ),
+                    fc2_weight_quantizer,
+                    num_groups,
+                    rowwise=True,
+                    columnwise=False,
+                    use_dense_single_group=use_dense_single_group,
+                    expected_shape=fc2_weight_shape,
+                    label="FC2",
+                )
+            else:
+                fc2_weight_quantizers = _weight_quantizers(fc2_op, num_groups)
+                grouped_fc2_weight = _quantize_unquantized_weights(
+                    materialize_weight_for_forward(grouped_fc2_weight),
+                    fc2_weight_quantizers,
+                    rowwise=True,
+                    columnwise=False,
+                    expected_shape=fc2_weight_shape,
+                )
         if isinstance(grouped_fc2_weight, GroupedTensor) and not hasattr(
             grouped_fc2_weight, "_with_gemm_swizzled_scales"
         ):
@@ -2405,7 +2474,9 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
             # Backward re-quantizes re-gathered distributed weights with the quantizers saved
             # here; other paths only read the first expert's quantizer.
             fc1_ctx.weight_quantizers = (
-                fc1_weight_quantizers if fc1_is_dist else [fc1_weight_quantizer]
+                fc1_weight_quantizers
+                if (fc1_is_dist and not fc1_op.single_grouped_weight)
+                else [fc1_weight_quantizer]
             )
             fc1_ctx.grad_output_quantizers = [fc1_grad_output_quantizer]
             fc1_ctx.dtype = dtype
@@ -2416,7 +2487,9 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
             fc2_ctx.input_quantizers = [fc2_input_quantizer]
             fc2_ctx.grad_output_quantizers = [fc2_grad_output_quantizer]
             fc2_ctx.weight_quantizers = (
-                fc2_weight_quantizers if fc2_is_dist else [fc2_weight_quantizer]
+                fc2_weight_quantizers
+                if (fc2_is_dist and not fc2_op.single_grouped_weight)
+                else [fc2_weight_quantizer]
             )
             fc2_ctx.dtype = dtype
             fc2_ctx.input_requires_grad = input_requires_grad
@@ -2692,13 +2765,25 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         # quantizers saved in forward (the live op's may have been replaced or cleared since).
         fc2_leader = fc2_op.weight if fc2_op.single_grouped_weight else fc2_op.weight0
         if is_distributed_weight(fc2_leader):
-            grouped_fc2_weight = _quantize_unquantized_weights(
-                materialize_weight_for_backward(fc2_leader),
-                fc2_ctx.weight_quantizers,
-                rowwise=False,
-                columnwise=True,
-                expected_shape=fc2_weight_shape,
-            )
+            if fc2_op.single_grouped_weight:
+                grouped_fc2_weight = _prepare_single_grouped_weight(
+                    _materialize_single_grouped(fc2_leader, for_backward=True, label="FC2"),
+                    fc2_ctx.weight_quantizers[0],
+                    num_groups,
+                    rowwise=False,
+                    columnwise=True,
+                    use_dense_single_group=use_dense_single_group,
+                    expected_shape=fc2_weight_shape,
+                    label="FC2",
+                )
+            else:
+                grouped_fc2_weight = _quantize_unquantized_weights(
+                    materialize_weight_for_backward(fc2_leader),
+                    fc2_ctx.weight_quantizers,
+                    rowwise=False,
+                    columnwise=True,
+                    expected_shape=fc2_weight_shape,
+                )
 
         fc2_d_dtype = torch.bfloat16 if use_nvfp4 else torch.float8_e4m3fn
         if use_nvfp4:
@@ -3107,13 +3192,25 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
             if is_distributed_weight(fc1_leader):
                 # BF16 GTP shards gather as BF16: quantize with the weight quantizers saved in
                 # forward (the live op's may have been replaced or cleared since).
-                grouped_fc1_weight = _quantize_unquantized_weights(
-                    materialize_weight_for_backward(fc1_leader),
-                    fc1_ctx.weight_quantizers,
-                    rowwise=False,
-                    columnwise=True,
-                    expected_shape=fc1_weight_shape,
-                )
+                if fc1_op.single_grouped_weight:
+                    grouped_fc1_weight = _prepare_single_grouped_weight(
+                        _materialize_single_grouped(fc1_leader, for_backward=True, label="FC1"),
+                        fc1_ctx.weight_quantizers[0],
+                        num_groups,
+                        rowwise=False,
+                        columnwise=True,
+                        use_dense_single_group=use_dense_single_group,
+                        expected_shape=fc1_weight_shape,
+                        label="FC1",
+                    )
+                else:
+                    grouped_fc1_weight = _quantize_unquantized_weights(
+                        materialize_weight_for_backward(fc1_leader),
+                        fc1_ctx.weight_quantizers,
+                        rowwise=False,
+                        columnwise=True,
+                        expected_shape=fc1_weight_shape,
+                    )
 
             use_single_group_dense_dgrad = use_dense_single_group
             if use_single_group_dense_dgrad:
@@ -3555,30 +3652,44 @@ def _bf16_materialize_weights(
 ) -> Optional[list[torch.Tensor]]:
     """BF16 per-expert weights for the GEMMs to read, or ``None`` to read the parameters.
 
-    A distributed weight group is gathered by its leader ``weight0`` for each GEMM, as in
-    the block-scaled op; ``_compute_grad_params`` handles the wgrad side, and packed
-    distributed weights are rejected. Quantized per-expert weights (e.g. NVFP4 or MXFP8
-    primary weights run outside their recipe, as in a BF16 evaluation) have no BF16
-    storage for the pointer table, so they are dequantized.
+    A distributed weight group is gathered by its leader (``weight`` when
+    ``single_grouped_weight=True``, else ``weight0``) for each GEMM, as in the
+    block-scaled op; ``_compute_grad_params`` handles the wgrad side. For
+    ``single_grouped_weight=True``, returns a 1-element list containing the packed
+    ``(num_groups, out_features, in_features)`` BF16 tensor. Quantized per-expert
+    weights (e.g. NVFP4 or MXFP8 primary weights run outside their recipe, as in a
+    BF16 evaluation) have no BF16 storage for the pointer table, so they are
+    dequantized.
     """
+    materialize = (
+        materialize_weight_for_backward if for_backward else materialize_weight_for_forward
+    )
+    expected = (fc_op.out_features, fc_op.in_features)
     if fc_op.single_grouped_weight:
-        if is_distributed_weight(fc_op.weight):
+        if not is_distributed_weight(fc_op.weight):
+            return None
+        gathered = _materialize_single_grouped(
+            fc_op.weight, for_backward=for_backward, label="BF16 grouped MLP"
+        )
+        if (
+            not isinstance(gathered, GroupedTensor)
+            or gathered.num_tensors != fc_op.num_groups
+            or gathered.rowwise_data is None
+            or gathered.rowwise_data.dtype != torch.bfloat16
+            or tuple(gathered.logical_shape) != (fc_op.num_groups * expected[0], expected[1])
+        ):
             raise RuntimeError(
-                "The BF16 fused grouped MLP supports distributed weights only with "
-                "single_grouped_weight=False."
+                "Distributed single grouped weight must materialize a BF16 GroupedTensor of "
+                f"{fc_op.num_groups} experts with shape {expected} for the BF16 fused grouped MLP."
             )
-        return None
+        return [gathered.rowwise_data.view(fc_op.num_groups, *expected)]
     leader = fc_op._parameters["weight0"]
     if not is_distributed_weight(leader):
         weights = _bf16_per_expert_weights(fc_op, fc_op.num_groups)
         if not any(is_quantized_tensor(w) for w in weights):
             return None
         return [maybe_dequantize(w, torch.bfloat16) for w in weights]
-    materialize = (
-        materialize_weight_for_backward if for_backward else materialize_weight_for_forward
-    )
     weights = materialize(leader)
-    expected = (fc_op.out_features, fc_op.in_features)
     if len(weights) != fc_op.num_groups or any(
         tuple(w.shape) != expected or w.dtype != torch.bfloat16 for w in weights
     ):
@@ -3622,7 +3733,10 @@ def _bf16_fprop_weight_kwargs(
 ) -> dict[str, Any]:
     """Forward-GEMM B operand: the packed ``(experts, out, in)`` weight, or K-major pointers."""
     if fc_op.single_grouped_weight:
-        return {"b_tensor": _bf16_packed_weight(fc_op, num_groups)}
+        b_tensor = (
+            materialized[0] if materialized is not None else _bf16_packed_weight(fc_op, num_groups)
+        )
+        return {"b_tensor": b_tensor}
     return {
         "b_ptrs": _bf16_weight_ptrs(fc_op, num_groups, device, materialized),
         "n": fc_op.out_features,
@@ -3643,7 +3757,10 @@ def _bf16_dgrad_weight_kwargs(
     and goes as one dense tensor; per-expert weights use the pointer table.
     """
     if fc_op.single_grouped_weight:
-        return {"b_tensor": _bf16_packed_weight(fc_op, num_groups), "b_major": "n"}
+        b_tensor = (
+            materialized[0] if materialized is not None else _bf16_packed_weight(fc_op, num_groups)
+        )
+        return {"b_tensor": b_tensor, "b_major": "n"}
     return {
         "b_ptrs": _bf16_weight_ptrs(fc_op, num_groups, device, materialized),
         "n": fc_op.in_features,

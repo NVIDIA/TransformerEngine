@@ -4549,6 +4549,87 @@ def _skip_unless_fused_mxfp8_supported(device: str, dtype: torch.dtype) -> None:
         pytest.skip("Fused grouped MLP requires BF16 data")
 
 
+class _FakeSingleGroupedDistWeight(GroupedTensor):
+    """Single-process fake DistributedWeight GroupedTensor owning a subset of whole experts."""
+
+    is_distributed_weight = True
+    is_routed_expert = True
+
+    def _gathered(self, scale: float) -> GroupedTensor:
+        scaled = (self._full_data * scale).contiguous()
+        if self.gather_quantized:
+            q = MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+            return tex.group_quantize(
+                scaled.view(self._num_gemms * self._weight_shape[0], self._weight_shape[1]),
+                q,
+                self._num_gemms,
+                None,
+            )
+        return GroupedTensor.make_grouped_tensor_from_rowwise_data(
+            num_tensors=self._num_gemms,
+            tensor_shape=self._weight_shape,
+            rowwise_data=scaled.view(-1),
+            dtype=scaled.dtype,
+        )
+
+    def materialize_group_for_forward(self):
+        self.calls["fwd"] += 1
+        return self._gathered(self.fwd_scale)
+
+    def materialize_group_for_backward(self, **kwargs):
+        self.calls["bwd"] += 1
+        return self._gathered(self.bwd_scale)
+
+    def finalize_group_grads(self, wgrads, **kwargs):
+        self.calls["finalize"] += 1
+        g = wgrads[0] if isinstance(wgrads, (list, tuple)) else wgrads
+        self.finalized_ptrs = [g.data_ptr()]
+        self.main_grad.add_(g[: self._owned].to(self.main_grad.dtype))
+        self.grad_added_to_main_grad = True
+        return None
+
+    def grad_buffer(self):
+        self.grad_buffer_calls += 1
+        return self.wgrad_scratch
+
+
+def _make_fake_single_grouped_dist_weight(
+    op, num_gemms, *, fwd_scale, bwd_scale, gather_quantized
+):
+    """Replace ``op.weight`` with a fake DistributedWeight GroupedTensor owning half the experts."""
+    full_data = (
+        op.weight.rowwise_data.view(num_gemms, op.out_features, op.in_features).detach().clone()
+    )
+    owned = max(1, num_gemms // 2)
+    shard_data = full_data[:owned].clone().contiguous()
+
+    shard = GroupedTensor.make_grouped_tensor_from_rowwise_data(
+        num_tensors=owned,
+        tensor_shape=(op.out_features, op.in_features),
+        rowwise_data=shard_data.view(-1),
+        dtype=shard_data.dtype,
+    )
+    param = torch.nn.Parameter(shard)
+    param.__class__ = _FakeSingleGroupedDistWeight
+    param._full_data = full_data
+    param._num_gemms = num_gemms
+    param._owned = owned
+    param._weight_shape = (op.out_features, op.in_features)
+    param.main_grad = torch.zeros(
+        (owned, op.out_features, op.in_features), dtype=torch.float32, device=full_data.device
+    )
+    param.wgrad_scratch = torch.full_like(full_data, 1234.0)
+    param.grad_buffer_calls = 0
+    param.grad_added_to_main_grad = False
+    param.calls = {"fwd": 0, "bwd": 0, "finalize": 0}
+    param.finalized_ptrs = []
+    param.fwd_scale = fwd_scale
+    param.bwd_scale = bwd_scale
+    param.gather_quantized = gather_quantized
+    op._parameters["weight"] = param
+    return op.weight
+
+
 def _make_dist_grouped_mlp(
     group_size,
     hidden_size,
@@ -4558,6 +4639,7 @@ def _make_dist_grouped_mlp(
     device,
     *,
     accumulate_into_main_grad: bool = False,
+    single_grouped_weight: bool = False,
 ):
     fc1 = te.ops.GroupedLinear(
         group_size,
@@ -4568,6 +4650,7 @@ def _make_dist_grouped_mlp(
         dtype=dtype,
         split_alignment=split_alignment,
         accumulate_into_main_grad=accumulate_into_main_grad,
+        single_grouped_weight=single_grouped_weight,
     )
     fc2 = te.ops.GroupedLinear(
         group_size,
@@ -4578,6 +4661,7 @@ def _make_dist_grouped_mlp(
         dtype=dtype,
         split_alignment=split_alignment,
         accumulate_into_main_grad=accumulate_into_main_grad,
+        single_grouped_weight=single_grouped_weight,
     )
     module = te.ops.Sequential(
         fc1, te.ops.ScaledSwiGLU(glu_interleave_size=glu_interleave_size), fc2
@@ -4735,6 +4819,211 @@ class TestGroupedMLPDistributedWeight:
             for w in (fc1_w, fc2_w):
                 assert w.grad_added_to_main_grad is True
                 assert w.grad is None, "distributed weights leave .grad unset"
+
+    @pytest.mark.parametrize("outer_recipe", [None, "nvfp4"])
+    @pytest.mark.parametrize("gather_quantized", [False, True])
+    @pytest.mark.parametrize("glu_interleave_size", [None, 32])
+    def test_fused_grouped_mlp_distributed_single_grouped_weight(
+        self,
+        outer_recipe,
+        gather_quantized,
+        glu_interleave_size,
+        *,
+        group_size: int = 4,
+        hidden_size: int = 256,
+        split_alignment: int = 256,
+        dtype: torch.dtype = torch.bfloat16,
+        device: str = "cuda",
+    ) -> None:
+        """Fused MXFP8 grouped MLP with distributed single_grouped_weight=True across two steps."""
+        _skip_unless_fused_mxfp8_supported(device, dtype)
+        if (
+            glu_interleave_size is None
+            and not grouped_mlp_module._cudnn_frontend_supports_gate_then_up()
+        ):
+            pytest.skip("Uninterleaved GLU is unavailable")
+        if outer_recipe == "nvfp4" and not nvfp4_available:
+            pytest.skip(reason_for_no_nvfp4)
+        torch.manual_seed(0)
+
+        split_sizes = torch.tensor(
+            [split_alignment, 2 * split_alignment, split_alignment, 2 * split_alignment],
+            dtype=torch.int,
+            device=device,
+        )
+        total_tokens = int(split_sizes.sum().item())
+
+        module, fc1, fc2 = _make_dist_grouped_mlp(
+            group_size,
+            hidden_size,
+            split_alignment,
+            glu_interleave_size,
+            dtype,
+            device,
+            accumulate_into_main_grad=True,
+            single_grouped_weight=True,
+        )
+        reference, ref_fc1, ref_fc2 = _make_dist_grouped_mlp(
+            group_size,
+            hidden_size,
+            split_alignment,
+            glu_interleave_size,
+            dtype,
+            device,
+            single_grouped_weight=True,
+        )
+        with torch.no_grad():
+            ref_fc1.weight.rowwise_data.copy_(fc1.weight.rowwise_data)
+            ref_fc2.weight.rowwise_data.copy_(fc2.weight.rowwise_data)
+
+        fc1_leader = _make_fake_single_grouped_dist_weight(
+            fc1,
+            group_size,
+            fwd_scale=1.0,
+            bwd_scale=_DIST_FC1_BWD_SCALE,
+            gather_quantized=gather_quantized,
+        )
+        fc2_leader = _make_fake_single_grouped_dist_weight(
+            fc2,
+            group_size,
+            fwd_scale=_DIST_FC2_FWD_SCALE,
+            bwd_scale=_DIST_FC2_BWD_SCALE,
+            gather_quantized=gather_quantized,
+        )
+
+        mxfp8_recipe = make_recipe("mxfp8")
+        outer = make_recipe(outer_recipe) if outer_recipe is not None else None
+        tols = dtype_tols(dtype)
+        owned = fc1_leader._owned
+
+        def _run(mod, inp, probs_in, dy_in):
+            outer_ctx = (
+                te.autocast(enabled=True, recipe=outer) if outer is not None else nullcontext()
+            )
+            with outer_ctx, te.autocast(enabled=True, recipe=mxfp8_recipe):
+                y = mod(inp, split_sizes, probs_in, split_sizes)
+            y.backward(dy_in)
+            return y.detach()
+
+        for step in (1, 2):
+            if step == 2:
+                # Mutate underlying weights between steps to prove fresh rematerialization.
+                with torch.no_grad():
+                    for leader, ref_fc in ((fc1_leader, ref_fc1), (fc2_leader, ref_fc2)):
+                        leader._full_data = (leader._full_data * 0.5).contiguous()
+                        ref_fc.weight.rowwise_data.copy_(leader._full_data.view(-1))
+
+            x = (torch.rand((total_tokens, hidden_size), dtype=dtype, device=device) - 0.5)
+            x.requires_grad_(True)
+            ref_x = x.detach().clone().requires_grad_(True)
+            probs = torch.rand((total_tokens,), dtype=dtype, device=device)
+            dy = torch.rand((total_tokens, hidden_size), dtype=dtype, device=device) - 0.5
+
+            out = _run(module, x, probs, dy)
+            ref_out = _run(reference, ref_x, probs, dy)
+
+            _assert_fused(module)
+            _assert_fused(reference)
+
+            for leader in (fc1_leader, fc2_leader):
+                assert leader.calls == {"fwd": step, "bwd": step, "finalize": step}
+                assert leader.grad_buffer_calls == step
+                assert leader.finalized_ptrs == [leader.wgrad_scratch.data_ptr()]
+                assert leader.grad_added_to_main_grad is True
+                assert leader.grad is None
+
+            torch.testing.assert_close(out, _DIST_FC2_FWD_SCALE * ref_out, rtol=0, atol=0)
+            torch.testing.assert_close(
+                x.grad, _DIST_FC1_BWD_SCALE * _DIST_FC2_BWD_SCALE * ref_x.grad, rtol=0, atol=0
+            )
+            ref_fc2_grad = ref_fc2.weight.grad.view(group_size, fc2.out_features, fc2.in_features)
+            ref_fc1_grad = ref_fc1.weight.grad.view(group_size, fc1.out_features, fc1.in_features)
+            torch.testing.assert_close(fc2_leader.main_grad.to(dtype), ref_fc2_grad[:owned], **tols)
+            torch.testing.assert_close(
+                fc1_leader.main_grad.to(dtype),
+                _DIST_FC2_BWD_SCALE * ref_fc1_grad[:owned],
+                **tols,
+            )
+
+    def test_distributed_single_grouped_weight_validation(self, monkeypatch) -> None:
+        """Malformed materialized single grouped weights fail loudly with RuntimeError."""
+        q = MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+        # Non-GroupedTensor
+        with pytest.raises(RuntimeError, match="expected GroupedTensor"):
+            grouped_mlp_module._prepare_single_grouped_weight(
+                torch.empty(4, 4),
+                q,
+                2,
+                rowwise=True,
+                columnwise=False,
+                use_dense_single_group=False,
+                label="FC1",
+            )
+        # Wrong num_tensors
+        bad_num = GroupedTensor.make_grouped_tensor_from_rowwise_data(
+            num_tensors=1,
+            tensor_shape=(16, 16),
+            rowwise_data=torch.empty(16 * 16, dtype=torch.bfloat16),
+            dtype=torch.bfloat16,
+        )
+        with pytest.raises(RuntimeError, match="expected 2"):
+            grouped_mlp_module._prepare_single_grouped_weight(
+                bad_num,
+                q,
+                2,
+                rowwise=True,
+                columnwise=False,
+                use_dense_single_group=False,
+                expected_shape=(16, 16),
+                label="FC1",
+            )
+        # Wrong logical_shape
+        bad_shape = GroupedTensor.make_grouped_tensor_from_rowwise_data(
+            num_tensors=2,
+            tensor_shape=(8, 16),
+            rowwise_data=torch.empty(2 * 8 * 16, dtype=torch.bfloat16),
+            dtype=torch.bfloat16,
+        )
+        with pytest.raises(RuntimeError, match="logical shape"):
+            grouped_mlp_module._prepare_single_grouped_weight(
+                bad_shape,
+                q,
+                2,
+                rowwise=True,
+                columnwise=False,
+                use_dense_single_group=False,
+                expected_shape=(16, 16),
+                label="FC1",
+            )
+        # Multiple tensors returned by materialize_weight_for_forward
+        monkeypatch.setattr(
+            grouped_mlp_module,
+            "materialize_weight_for_forward",
+            lambda _w: [bad_num, bad_num],
+        )
+        with pytest.raises(RuntimeError, match="expected 1 GroupedTensor"):
+            grouped_mlp_module._materialize_single_grouped(
+                bad_num, for_backward=False, label="FC1"
+            )
+        # BF16 path rejects non-BF16 gathered single grouped weight
+        ops = _bf16_mlp_ops(num_groups=2, single_grouped_weight=True)
+        fp32_gt = GroupedTensor.make_grouped_tensor_from_rowwise_data(
+            num_tensors=2,
+            tensor_shape=(ops[0].out_features, ops[0].in_features),
+            rowwise_data=torch.empty(
+                2 * ops[0].out_features * ops[0].in_features, dtype=torch.float32
+            ),
+            dtype=torch.float32,
+        )
+        monkeypatch.setattr(
+            grouped_mlp_module, "is_distributed_weight", lambda w: w is ops[0].weight
+        )
+        monkeypatch.setattr(
+            grouped_mlp_module, "materialize_weight_for_forward", lambda _w: [fp32_gt]
+        )
+        with pytest.raises(RuntimeError, match="BF16 GroupedTensor"):
+            grouped_mlp_module._bf16_materialize_weights(ops[0], for_backward=False)
+        assert grouped_mlp_module._bf16_materialize_weights(ops[2], for_backward=False) is None
 
     def _check_sharded_weights_rematerialize(
         self, quantization, num_groups, traced_cudnn_grouped_glu_wrappers
@@ -5835,15 +6124,55 @@ class TestGroupedMLPBf16FusedOp:
         fused, fused_cls = self._fuse(monkeypatch, ops, None)
         assert len(fused) == 1 and isinstance(fused[0], fused_cls)
 
-    def test_distributed_packed_weight_raises(self, monkeypatch) -> None:
-        """A packed distributed weight raises before any GEMM could read the shard."""
-        ops = _bf16_mlp_ops(num_groups=2, single_grouped_weight=True)
-        monkeypatch.setattr(
-            grouped_mlp_module, "is_distributed_weight", lambda w: w is ops[0].weight
+    def test_distributed_single_grouped_weight_dispatch(self) -> None:
+        """BF16 fused grouped MLP with distributed single_grouped_weight=True."""
+        self._skip_unless_bf16_fusion()
+        fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+        torch.manual_seed(0)
+        num_groups = 2
+        ref_ops = _bf16_mlp_ops(num_groups=num_groups, single_grouped_weight=True)
+        ops = _bf16_mlp_ops(
+            num_groups=num_groups, single_grouped_weight=True, accumulate_into_main_grad=True
         )
-        with pytest.raises(RuntimeError, match="single_grouped_weight=False"):
-            grouped_mlp_module._bf16_materialize_weights(ops[0], for_backward=False)
-        assert grouped_mlp_module._bf16_materialize_weights(ops[2], for_backward=False) is None
+        with torch.no_grad():
+            for fc, ref_fc in ((ops[0], ref_ops[0]), (ops[2], ref_ops[2])):
+                fc.weight.rowwise_data.copy_(ref_fc.weight.rowwise_data)
+        leaders = [
+            _make_fake_single_grouped_dist_weight(
+                ops[0], num_groups, fwd_scale=1.0, bwd_scale=1.0, gather_quantized=False
+            ),
+            _make_fake_single_grouped_dist_weight(
+                ops[2], num_groups, fwd_scale=1.0, bwd_scale=1.0, gather_quantized=False
+            ),
+        ]
+        split_sizes, x_ref, probs_ref = _bf16_mlp_inputs(ops, num_groups)
+        dy = torch.randn(x_ref.shape[0], ops[2].out_features, dtype=torch.bfloat16, device="cuda")
+
+        outs = []
+        for m in (te.ops.Sequential(*ops), te.ops.Sequential(*ref_ops)):
+            x = x_ref.clone().requires_grad_(True)
+            probs = probs_ref.clone().requires_grad_(True)
+            y = m(x, split_sizes, probs, split_sizes)
+            y.backward(dy)
+            assert isinstance(m._module_groups[0]._forward_ops[0][0], fused_cls)
+            outs.append((y, x.grad, probs.grad))
+
+        for leader in leaders:
+            assert leader.calls == {"fwd": 1, "bwd": 1, "finalize": 1}
+            assert leader.grad_buffer_calls == 1
+            assert leader.grad_added_to_main_grad is True
+            assert leader.grad is None
+        (y, dx, dprobs), (y_ref, dx_ref, dprobs_ref) = outs
+        torch.testing.assert_close(y, y_ref, rtol=0, atol=0)
+        torch.testing.assert_close(dx, dx_ref, rtol=0, atol=0)
+        torch.testing.assert_close(dprobs, dprobs_ref, **dtype_tols(torch.bfloat16))
+        for leader, ref_fc in zip(leaders, (ref_ops[0], ref_ops[2])):
+            ref_g = ref_fc.weight.grad.view(num_groups, ref_fc.out_features, ref_fc.in_features)
+            torch.testing.assert_close(
+                leader.main_grad.to(torch.bfloat16),
+                ref_g[: leader._owned],
+                **dtype_tols(torch.bfloat16),
+            )
 
     def test_distributed_weight_dispatch(self) -> None:
         """Every GEMM uses gathered weights and wgrads are finalized into main_grad.
