@@ -29,6 +29,14 @@ void nvte_group_quantize(const NVTEGroupedTensor input, NVTEGroupedTensor output
                                                               workspace);
 }
 
+void nvte_group_quantize_gather(const NVTETensor input, const NVTETensor row_index,
+                                NVTEGroupedTensor output, const NVTEQuantizationConfig quant_config,
+                                cudaStream_t stream) {
+  NVTE_API_CALL(nvte_group_quantize_gather);
+  using namespace transformer_engine;
+  dispatch::group_quantize_gather_fwd_helper(input, row_index, output, quant_config, stream);
+}
+
 void nvte_group_dequantize(const NVTEGroupedTensor input, NVTEGroupedTensor output,
                            NVTETensor workspace, cudaStream_t stream) {
   NVTE_API_CALL(nvte_group_dequantize);
