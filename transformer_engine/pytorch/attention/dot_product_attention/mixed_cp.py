@@ -9,6 +9,7 @@ import torch.distributed as dist
 import triton
 
 from transformer_engine.common.triton.cp_packing import _pack_cp_tensors, _unpack_cp_tensors
+from transformer_engine.pytorch.distributed import get_distributed_world_size
 from transformer_engine.pytorch.utils import get_device_compute_capability
 
 
@@ -51,11 +52,12 @@ def _backward(q, k, v, output, gradient, lse, group, softmax_scale, deterministi
         causal=True,
         deterministic=deterministic,
     )
+    del q, k, v, output, gradient, lse
     return _to_sequence(dq.transpose(0, 1), dk.transpose(0, 1), dv.transpose(0, 1), group)
 
 
 def _exchange(tensors: tuple, group: object, *, forward: bool, lse=None) -> tuple:
-    size = dist.get_world_size(group)
+    size = get_distributed_world_size(group)
     q, k, v = tensors[:3]
     sequence, batch, heads, _ = q.shape
     if (
@@ -75,8 +77,10 @@ def _exchange(tensors: tuple, group: object, *, forward: bool, lse=None) -> tupl
     local_s, local_h = (sequence, heads // size) if forward else (sequence // size, heads)
     if local_s % 2 or (forward and heads % size):
         raise ValueError("Invalid balanced CP partition")
-    width = triton.cdiv(2 * dq + 3 * dv + 2, 64) * 64 if forward else 2 * dq + dv
-    elements = size * local_s * batch * local_h * width
+    width = 2 * dq + 3 * dv + 2 if forward else 2 * dq + dv
+    rows = size * local_s * batch * local_h
+    elements = rows * width
+    block = triton.next_power_of_2(width)
     # Strided inputs can require wide offsets even when the payload is small.
     index64 = elements >= 2**31 or any(
         sum((dim - 1) * stride for dim, stride in zip(t.shape, t.stride())) >= 2**31
@@ -89,7 +93,9 @@ def _exchange(tensors: tuple, group: object, *, forward: bool, lse=None) -> tupl
     o, do = tensors[3:] if forward else (q, q)
     if forward and (lse.dtype != torch.float32 or lse.shape != (batch, heads, sequence)):
         raise ValueError("Unexpected native LSE geometry")
-    _pack_cp_tensors[(triton.cdiv(wire.numel() // 2, 1024),)](
+    # The kernels take the shape at run time: one compile serves every sequence length and batch.
+    # Each program copies one wire row, and one warp per program measured fastest for these rows.
+    _pack_cp_tensors[(rows,)](
         q.view(torch.int16),
         k.view(torch.int16),
         v.view(torch.int16),
@@ -99,8 +105,6 @@ def _exchange(tensors: tuple, group: object, *, forward: bool, lse=None) -> tupl
         wire.view(torch.int16),
         local_s,
         batch,
-        dq,
-        dv,
         local_h,
         size,
         q.stride(0),
@@ -121,10 +125,13 @@ def _exchange(tensors: tuple, group: object, *, forward: bool, lse=None) -> tupl
         lse.stride(0) if forward else 0,
         lse.stride(1) if forward else 0,
         lse.stride(2) if forward else 0,
+        dq,
+        dv,
         forward,
         width,
-        1024,
+        block,
         index64,
+        num_warps=1,
     )
     dist.all_to_all_single(received, wire, group=group)
     # The sent buffer is dead after the collective and becomes the output slab.
@@ -146,7 +153,7 @@ def _exchange(tensors: tuple, group: object, *, forward: bool, lse=None) -> tupl
     )
     qo, ko, vo = outputs[0], outputs[1], outputs[2]
     oo, d_o = outputs[3:] if forward else (qo, qo)
-    _unpack_cp_tensors[(triton.cdiv(wire.numel() // 2, 1024),)](
+    _unpack_cp_tensors[(rows,)](
         received.view(torch.int16),
         qo.view(torch.int16),
         ko.view(torch.int16),
@@ -156,14 +163,15 @@ def _exchange(tensors: tuple, group: object, *, forward: bool, lse=None) -> tupl
         global_lse.view(torch.int16) if forward else None,
         local_s,
         batch,
-        dq,
-        dv,
         local_h,
         size,
+        dq,
+        dv,
         forward,
         width,
-        1024,
+        block,
         index64,
+        num_warps=1,
     )
     return (*outputs, global_lse) if forward else tuple(outputs)
 

@@ -211,6 +211,29 @@ def test_exchange_large_stride():
     torch.testing.assert_close(actual[0].view(torch.int16), expected, rtol=0, atol=0)
 
 
+def test_exchange_compiles_once():
+    """A new sequence length or batch size reuses the compiled packing kernels."""
+    kernels = (mixed_cp._pack_cp_tensors, mixed_cp._unpack_cp_tensors)
+
+    def exchange(sequence, batch):
+        tensors = [
+            torch.randn(sequence, batch, 16, width, device="cuda", dtype=torch.bfloat16)
+            for width in (192, 192, 128, 128, 128)
+        ]
+        lse = torch.randn(batch, 16, sequence, device="cuda", dtype=torch.float32)
+        mixed_cp._to_sequence(*mixed_cp._to_heads(*tensors, lse, GROUP)[:3], GROUP)
+
+    def compiled():
+        return [sum(len(cache[0]) for cache in kernel.device_caches.values()) for kernel in kernels]
+
+    exchange(128, 2)
+    before = compiled()
+    # 130 is not a multiple of 16 and batch 1 is a value Triton specializes by default.
+    for sequence, batch in ((130, 2), (256, 1), (192, 3)):
+        exchange(sequence, batch)
+    assert compiled() == before
+
+
 @pytest.mark.parametrize("batch", [1, 2])
 def test_changed_input_graph_replay(monkeypatch, batch):
     module, inputs, gradient, _, _ = make_case(batch=batch)
