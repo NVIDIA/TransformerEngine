@@ -163,30 +163,30 @@ Error_Type NormForwardFFI(cudaStream_t stream, Buffer_Type x_buf, Buffer_Type sc
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(NormForwardHandler, NormForwardFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // x
-                                  .Arg<Buffer_Type>()      // scale
-                                  .Arg<Buffer_Type>()      // amax
-                                  .Arg<Buffer_Type>()      // gamma
-                                  .Arg<Buffer_Type>()      // beta
-                                  .Ret<Buffer_Type>()      // output
-                                  .Ret<Buffer_Type>()      // colwise_output
-                                  .Ret<Buffer_Type>()      // scale_inv
-                                  .Ret<Buffer_Type>()      // colwise_scale_inv
-                                  .Ret<Buffer_Type>()      // updated_amax
-                                  .Ret<Buffer_Type>()      // mu
-                                  .Ret<Buffer_Type>()      // rsigma
-                                  .Ret<Buffer_Type>()      // wkspace
-                                  .Attr<int64_t>("norm_type")
-                                  .Attr<bool>("zero_centered_gamma")
-                                  .Attr<double>("epsilon")
-                                  .Attr<int64_t>("sm_margin")
-                                  .Attr<JAXX_Scaling_Mode>("scaling_mode")
-                                  .Attr<JAXX_Quantize_Layout>("quantize_layout")
-                                  .Attr<bool>("output_amax_when_no_scaling"),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(NormForwardHandler, NormForwardFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // x
+                                .Arg<Buffer_Type>()      // scale
+                                .Arg<Buffer_Type>()      // amax
+                                .Arg<Buffer_Type>()      // gamma
+                                .Arg<Buffer_Type>()      // beta
+                                .Ret<Buffer_Type>()      // output
+                                .Ret<Buffer_Type>()      // colwise_output
+                                .Ret<Buffer_Type>()      // scale_inv
+                                .Ret<Buffer_Type>()      // colwise_scale_inv
+                                .Ret<Buffer_Type>()      // updated_amax
+                                .Ret<Buffer_Type>()      // mu
+                                .Ret<Buffer_Type>()      // rsigma
+                                .Ret<Buffer_Type>()      // wkspace
+                                .Attr<int64_t>("norm_type")
+                                .Attr<bool>("zero_centered_gamma")
+                                .Attr<double>("epsilon")
+                                .Attr<int64_t>("sm_margin")
+                                .Attr<JAXX_Scaling_Mode>("scaling_mode")
+                                .Attr<JAXX_Quantize_Layout>("quantize_layout")
+                                .Attr<bool>("output_amax_when_no_scaling"),
+                            FFI_CudaGraph_Traits);
 
 Error_Type NormForwardInitializeFFI(
     cudaStream_t stream, Buffer_Type x_buf, Buffer_Type scale_buf, Buffer_Type amax_buf,
@@ -203,29 +203,29 @@ Error_Type NormForwardInitializeFFI(
                              scaling_mode, quantize_layout, output_amax_when_no_scaling);
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(NormForwardInitializeHandler, NormForwardInitializeFFI,
-                              FFI::Bind<FFI_Initialize>()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // x
-                                  .Arg<Buffer_Type>()      // scale
-                                  .Arg<Buffer_Type>()      // amax
-                                  .Arg<Buffer_Type>()      // gamma
-                                  .Arg<Buffer_Type>()      // beta
-                                  .Ret<Buffer_Type>()      // output
-                                  .Ret<Buffer_Type>()      // colwise_output
-                                  .Ret<Buffer_Type>()      // scale_inv
-                                  .Ret<Buffer_Type>()      // colwise_scale_inv
-                                  .Ret<Buffer_Type>()      // updated_amax
-                                  .Ret<Buffer_Type>()      // mu
-                                  .Ret<Buffer_Type>()      // rsigma
-                                  .Ret<Buffer_Type>()      // wkspace
-                                  .Attr<int64_t>("norm_type")
-                                  .Attr<bool>("zero_centered_gamma")
-                                  .Attr<double>("epsilon")
-                                  .Attr<int64_t>("sm_margin")
-                                  .Attr<JAXX_Scaling_Mode>("scaling_mode")
-                                  .Attr<JAXX_Quantize_Layout>("quantize_layout")
-                                  .Attr<bool>("output_amax_when_no_scaling"));
+NVTE_JAX_DEFINE_FFI_HANDLER(NormForwardInitializeHandler, NormForwardInitializeFFI,
+                            FFI::Bind<FFI_Initialize>()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // x
+                                .Arg<Buffer_Type>()      // scale
+                                .Arg<Buffer_Type>()      // amax
+                                .Arg<Buffer_Type>()      // gamma
+                                .Arg<Buffer_Type>()      // beta
+                                .Ret<Buffer_Type>()      // output
+                                .Ret<Buffer_Type>()      // colwise_output
+                                .Ret<Buffer_Type>()      // scale_inv
+                                .Ret<Buffer_Type>()      // colwise_scale_inv
+                                .Ret<Buffer_Type>()      // updated_amax
+                                .Ret<Buffer_Type>()      // mu
+                                .Ret<Buffer_Type>()      // rsigma
+                                .Ret<Buffer_Type>()      // wkspace
+                                .Attr<int64_t>("norm_type")
+                                .Attr<bool>("zero_centered_gamma")
+                                .Attr<double>("epsilon")
+                                .Attr<int64_t>("sm_margin")
+                                .Attr<JAXX_Scaling_Mode>("scaling_mode")
+                                .Attr<JAXX_Quantize_Layout>("quantize_layout")
+                                .Attr<bool>("output_amax_when_no_scaling"));
 
 pybind11::tuple GetNormBackwardWorkspaceSizes(size_t batch_size, size_t hidden_size, DType in_dtype,
                                               DType w_dtype, NVTE_Norm_Type norm_type,
@@ -335,22 +335,22 @@ Error_Type NormBackwardFFI(cudaStream_t stream, Buffer_Type dz_buf, Buffer_Type 
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(NormBackwardHandler, NormBackwardFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // dz
-                                  .Arg<Buffer_Type>()      // x
-                                  .Arg<Buffer_Type>()      // mu
-                                  .Arg<Buffer_Type>()      // rsigma
-                                  .Arg<Buffer_Type>()      // gamma
-                                  .Ret<Buffer_Type>()      // xgrad
-                                  .Ret<Buffer_Type>()      // wgrad
-                                  .Ret<Buffer_Type>()      // dbeta
-                                  .Ret<Buffer_Type>()      // wkspace
-                                  .Attr<int64_t>("norm_type")
-                                  .Attr<bool>("zero_centered_gamma")
-                                  .Attr<int64_t>("sm_margin"),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(NormBackwardHandler, NormBackwardFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // dz
+                                .Arg<Buffer_Type>()      // x
+                                .Arg<Buffer_Type>()      // mu
+                                .Arg<Buffer_Type>()      // rsigma
+                                .Arg<Buffer_Type>()      // gamma
+                                .Ret<Buffer_Type>()      // xgrad
+                                .Ret<Buffer_Type>()      // wgrad
+                                .Ret<Buffer_Type>()      // dbeta
+                                .Ret<Buffer_Type>()      // wkspace
+                                .Attr<int64_t>("norm_type")
+                                .Attr<bool>("zero_centered_gamma")
+                                .Attr<int64_t>("sm_margin"),
+                            FFI_CudaGraph_Traits);
 
 Error_Type NormBackwardInitializeFFI(cudaStream_t stream, Buffer_Type dz_buf, Buffer_Type x_buf,
                                      Buffer_Type mu_buf, Buffer_Type rsigma_buf,
@@ -363,21 +363,21 @@ Error_Type NormBackwardInitializeFFI(cudaStream_t stream, Buffer_Type dz_buf, Bu
                              norm_type, zero_centered_gamma, sm_margin);
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(NormBackwardInitializeHandler, NormBackwardInitializeFFI,
-                              FFI::Bind<FFI_Initialize>()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // dz
-                                  .Arg<Buffer_Type>()      // x
-                                  .Arg<Buffer_Type>()      // mu
-                                  .Arg<Buffer_Type>()      // rsigma
-                                  .Arg<Buffer_Type>()      // gamma
-                                  .Ret<Buffer_Type>()      // xgrad
-                                  .Ret<Buffer_Type>()      // wgrad
-                                  .Ret<Buffer_Type>()      // dbeta
-                                  .Ret<Buffer_Type>()      // wkspace
-                                  .Attr<int64_t>("norm_type")
-                                  .Attr<bool>("zero_centered_gamma")
-                                  .Attr<int64_t>("sm_margin"));
+NVTE_JAX_DEFINE_FFI_HANDLER(NormBackwardInitializeHandler, NormBackwardInitializeFFI,
+                            FFI::Bind<FFI_Initialize>()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // dz
+                                .Arg<Buffer_Type>()      // x
+                                .Arg<Buffer_Type>()      // mu
+                                .Arg<Buffer_Type>()      // rsigma
+                                .Arg<Buffer_Type>()      // gamma
+                                .Ret<Buffer_Type>()      // xgrad
+                                .Ret<Buffer_Type>()      // wgrad
+                                .Ret<Buffer_Type>()      // dbeta
+                                .Ret<Buffer_Type>()      // wkspace
+                                .Attr<int64_t>("norm_type")
+                                .Attr<bool>("zero_centered_gamma")
+                                .Attr<int64_t>("sm_margin"));
 
 }  // namespace jax
 }  // namespace transformer_engine

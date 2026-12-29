@@ -112,16 +112,16 @@ Error_Type InspectFFI(cudaStream_t stream, Buffer_Type input_buf, Buffer_Type mi
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(InspectHandler, InspectFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()          // stream
-                                  .Arg<Buffer_Type>()              // input
-                                  .Arg<Buffer_Type>()              // min
-                                  .Arg<Buffer_Type>()              // max
-                                  .Arg<Buffer_Type>()              // mean
-                                  .Arg<Buffer_Type>()              // std
-                                  .Ret<Buffer_Type>()              // output
-                                  .Attr<std::string_view>("name")  // probe name
+NVTE_JAX_DEFINE_FFI_HANDLER(InspectHandler, InspectFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()          // stream
+                                .Arg<Buffer_Type>()              // input
+                                .Arg<Buffer_Type>()              // min
+                                .Arg<Buffer_Type>()              // max
+                                .Arg<Buffer_Type>()              // mean
+                                .Arg<Buffer_Type>()              // std
+                                .Ret<Buffer_Type>()              // output
+                                .Attr<std::string_view>("name")  // probe name
 );
 
 }  // namespace jax

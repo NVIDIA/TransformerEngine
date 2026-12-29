@@ -228,20 +228,20 @@ void RegisterCudnnGraph(int64_t hash0, int64_t hash1, std::string serialized_gra
   cache.serialized_plans.try_emplace(GraphKey(hash0, hash1), std::move(serialized_graph));
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(CudnnGraphHandler, ExecuteGraph,
-                              xla::ffi::Ffi::Bind()
-                                  .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
-                                  .RemainingArgs()
-                                  .RemainingRets()
-                                  .Attrs(),
-                              {xla::ffi::Traits::kCmdBufferCompatible});
+NVTE_JAX_DEFINE_FFI_HANDLER(CudnnGraphHandler, ExecuteGraph,
+                            xla::ffi::Ffi::Bind()
+                                .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
+                                .RemainingArgs()
+                                .RemainingRets()
+                                .Attrs(),
+                            {xla::ffi::Traits::kCmdBufferCompatible});
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(CudnnGraphInitializeHandler, InitializeGraph,
-                              xla::ffi::Ffi::Bind<xla::ffi::ExecutionStage::kInitialize>()
-                                  .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
-                                  .RemainingArgs()
-                                  .RemainingRets()
-                                  .Attrs());
+NVTE_JAX_DEFINE_FFI_HANDLER(CudnnGraphInitializeHandler, InitializeGraph,
+                            xla::ffi::Ffi::Bind<xla::ffi::ExecutionStage::kInitialize>()
+                                .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
+                                .RemainingArgs()
+                                .RemainingRets()
+                                .Attrs());
 
 }  // namespace jax
 }  // namespace transformer_engine

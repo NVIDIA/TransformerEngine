@@ -66,13 +66,13 @@ Error_Type ScaledUpperTriangMaskedSoftmaxForwardFFI(cudaStream_t stream, Buffer_
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(ScaledSoftmaxForwardHandler, ScaledSoftmaxForwardFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // input
-                                  .Ret<Buffer_Type>()      // output
-                                  .Attr<double>("scale_factor"),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(ScaledSoftmaxForwardHandler, ScaledSoftmaxForwardFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // input
+                                .Ret<Buffer_Type>()      // output
+                                .Attr<double>("scale_factor"),
+                            FFI_CudaGraph_Traits);
 
 Error_Type ScaledSoftmaxForwardInitializeFFI(cudaStream_t stream, Buffer_Type input_buf,
                                              Result_Type output_buf, double scale_factor_) {
@@ -80,22 +80,22 @@ Error_Type ScaledSoftmaxForwardInitializeFFI(cudaStream_t stream, Buffer_Type in
                              scale_factor_);
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(ScaledSoftmaxForwardInitializeHandler,
-                              ScaledSoftmaxForwardInitializeFFI,
-                              FFI::Bind<FFI_Initialize>()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // input
-                                  .Ret<Buffer_Type>()      // output
-                                  .Attr<double>("scale_factor"));
+NVTE_JAX_DEFINE_FFI_HANDLER(ScaledSoftmaxForwardInitializeHandler,
+                            ScaledSoftmaxForwardInitializeFFI,
+                            FFI::Bind<FFI_Initialize>()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // input
+                                .Ret<Buffer_Type>()      // output
+                                .Attr<double>("scale_factor"));
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(ScaledMaskedSoftmaxForwardHandler, ScaledMaskedSoftmaxForwardFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // input
-                                  .Arg<Buffer_Type>()      // mask
-                                  .Ret<Buffer_Type>()      // output
-                                  .Attr<double>("scale_factor"),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(ScaledMaskedSoftmaxForwardHandler, ScaledMaskedSoftmaxForwardFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // input
+                                .Arg<Buffer_Type>()      // mask
+                                .Ret<Buffer_Type>()      // output
+                                .Attr<double>("scale_factor"),
+                            FFI_CudaGraph_Traits);
 
 Error_Type ScaledMaskedSoftmaxForwardInitializeFFI(cudaStream_t stream, Buffer_Type input_buf,
                                                    Buffer_Type mask_buf, Result_Type output_buf,
@@ -104,23 +104,23 @@ Error_Type ScaledMaskedSoftmaxForwardInitializeFFI(cudaStream_t stream, Buffer_T
                              mask_buf, output_buf, scale_factor_);
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(ScaledMaskedSoftmaxForwardInitializeHandler,
-                              ScaledMaskedSoftmaxForwardInitializeFFI,
-                              FFI::Bind<FFI_Initialize>()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // input
-                                  .Arg<Buffer_Type>()      // mask
-                                  .Ret<Buffer_Type>()      // output
-                                  .Attr<double>("scale_factor"));
+NVTE_JAX_DEFINE_FFI_HANDLER(ScaledMaskedSoftmaxForwardInitializeHandler,
+                            ScaledMaskedSoftmaxForwardInitializeFFI,
+                            FFI::Bind<FFI_Initialize>()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // input
+                                .Arg<Buffer_Type>()      // mask
+                                .Ret<Buffer_Type>()      // output
+                                .Attr<double>("scale_factor"));
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(ScaledUpperTriangMaskedSoftmaxForwardHandler,
-                              ScaledUpperTriangMaskedSoftmaxForwardFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // input
-                                  .Ret<Buffer_Type>()      // output
-                                  .Attr<double>("scale_factor"),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(ScaledUpperTriangMaskedSoftmaxForwardHandler,
+                            ScaledUpperTriangMaskedSoftmaxForwardFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // input
+                                .Ret<Buffer_Type>()      // output
+                                .Attr<double>("scale_factor"),
+                            FFI_CudaGraph_Traits);
 
 Error_Type ScaledUpperTriangMaskedSoftmaxForwardInitializeFFI(cudaStream_t stream,
                                                               Buffer_Type input_buf,
@@ -130,13 +130,13 @@ Error_Type ScaledUpperTriangMaskedSoftmaxForwardInitializeFFI(cudaStream_t strea
                              input_buf, output_buf, scale_factor_);
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(ScaledUpperTriangMaskedSoftmaxForwardInitializeHandler,
-                              ScaledUpperTriangMaskedSoftmaxForwardInitializeFFI,
-                              FFI::Bind<FFI_Initialize>()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // input
-                                  .Ret<Buffer_Type>()      // output
-                                  .Attr<double>("scale_factor"));
+NVTE_JAX_DEFINE_FFI_HANDLER(ScaledUpperTriangMaskedSoftmaxForwardInitializeHandler,
+                            ScaledUpperTriangMaskedSoftmaxForwardInitializeFFI,
+                            FFI::Bind<FFI_Initialize>()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // input
+                                .Ret<Buffer_Type>()      // output
+                                .Attr<double>("scale_factor"));
 
 #define SOFTMAX_BACKWARD_COMMON_BLOCK                                       \
   auto *grad_output = grad_output_buf.untyped_data();                       \
@@ -170,14 +170,14 @@ Error_Type ScaledUpperTriangMaskedSoftmaxBackwardFFI(cudaStream_t stream,
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(ScaledSoftmaxBackwardHandler, ScaledSoftmaxBackwardFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // grad_output
-                                  .Arg<Buffer_Type>()      // softmax_output
-                                  .Ret<Buffer_Type>()      // dgrad
-                                  .Attr<double>("scale_factor"),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(ScaledSoftmaxBackwardHandler, ScaledSoftmaxBackwardFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // grad_output
+                                .Arg<Buffer_Type>()      // softmax_output
+                                .Ret<Buffer_Type>()      // dgrad
+                                .Attr<double>("scale_factor"),
+                            FFI_CudaGraph_Traits);
 
 Error_Type ScaledSoftmaxBackwardInitializeFFI(cudaStream_t stream, Buffer_Type grad_output_buf,
                                               Buffer_Type softmax_output_buf, Result_Type dgrad_buf,
@@ -186,44 +186,44 @@ Error_Type ScaledSoftmaxBackwardInitializeFFI(cudaStream_t stream, Buffer_Type g
                              softmax_output_buf, dgrad_buf, scale_factor_);
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(ScaledSoftmaxBackwardInitializeHandler,
-                              ScaledSoftmaxBackwardInitializeFFI,
-                              FFI::Bind<FFI_Initialize>()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // grad_output
-                                  .Arg<Buffer_Type>()      // softmax_output
-                                  .Ret<Buffer_Type>()      // dgrad
-                                  .Attr<double>("scale_factor"));
+NVTE_JAX_DEFINE_FFI_HANDLER(ScaledSoftmaxBackwardInitializeHandler,
+                            ScaledSoftmaxBackwardInitializeFFI,
+                            FFI::Bind<FFI_Initialize>()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // grad_output
+                                .Arg<Buffer_Type>()      // softmax_output
+                                .Ret<Buffer_Type>()      // dgrad
+                                .Attr<double>("scale_factor"));
 
 // The backward of ScaledMaskedSoftmax is equivalent to ScaledSoftmax
-XLA_FFI_DEFINE_HANDLER_SYMBOL(ScaledMaskedSoftmaxBackwardHandler, ScaledSoftmaxBackwardFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // grad_output
-                                  .Arg<Buffer_Type>()      // softmax_output
-                                  .Ret<Buffer_Type>()      // dgrad
-                                  .Attr<double>("scale_factor"),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(ScaledMaskedSoftmaxBackwardHandler, ScaledSoftmaxBackwardFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // grad_output
+                                .Arg<Buffer_Type>()      // softmax_output
+                                .Ret<Buffer_Type>()      // dgrad
+                                .Attr<double>("scale_factor"),
+                            FFI_CudaGraph_Traits);
 
 // ScaledMaskedSoftmax backward initialize reuses ScaledSoftmaxBackwardInitializeFFI
-XLA_FFI_DEFINE_HANDLER_SYMBOL(ScaledMaskedSoftmaxBackwardInitializeHandler,
-                              ScaledSoftmaxBackwardInitializeFFI,
-                              FFI::Bind<FFI_Initialize>()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // grad_output
-                                  .Arg<Buffer_Type>()      // softmax_output
-                                  .Ret<Buffer_Type>()      // dgrad
-                                  .Attr<double>("scale_factor"));
+NVTE_JAX_DEFINE_FFI_HANDLER(ScaledMaskedSoftmaxBackwardInitializeHandler,
+                            ScaledSoftmaxBackwardInitializeFFI,
+                            FFI::Bind<FFI_Initialize>()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // grad_output
+                                .Arg<Buffer_Type>()      // softmax_output
+                                .Ret<Buffer_Type>()      // dgrad
+                                .Attr<double>("scale_factor"));
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(ScaledUpperTriangMaskedSoftmaxBackwardHandler,
-                              ScaledUpperTriangMaskedSoftmaxBackwardFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // grad_output
-                                  .Arg<Buffer_Type>()      // softmax_output
-                                  .Ret<Buffer_Type>()      // dgrad
-                                  .Attr<double>("scale_factor"),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(ScaledUpperTriangMaskedSoftmaxBackwardHandler,
+                            ScaledUpperTriangMaskedSoftmaxBackwardFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // grad_output
+                                .Arg<Buffer_Type>()      // softmax_output
+                                .Ret<Buffer_Type>()      // dgrad
+                                .Attr<double>("scale_factor"),
+                            FFI_CudaGraph_Traits);
 
 Error_Type ScaledUpperTriangMaskedSoftmaxBackwardInitializeFFI(cudaStream_t stream,
                                                                Buffer_Type grad_output_buf,
@@ -234,14 +234,14 @@ Error_Type ScaledUpperTriangMaskedSoftmaxBackwardInitializeFFI(cudaStream_t stre
                              grad_output_buf, softmax_output_buf, dgrad_buf, scale_factor_);
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(ScaledUpperTriangMaskedSoftmaxBackwardInitializeHandler,
-                              ScaledUpperTriangMaskedSoftmaxBackwardInitializeFFI,
-                              FFI::Bind<FFI_Initialize>()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // grad_output
-                                  .Arg<Buffer_Type>()      // softmax_output
-                                  .Ret<Buffer_Type>()      // dgrad
-                                  .Attr<double>("scale_factor"));
+NVTE_JAX_DEFINE_FFI_HANDLER(ScaledUpperTriangMaskedSoftmaxBackwardInitializeHandler,
+                            ScaledUpperTriangMaskedSoftmaxBackwardInitializeFFI,
+                            FFI::Bind<FFI_Initialize>()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // grad_output
+                                .Arg<Buffer_Type>()      // softmax_output
+                                .Ret<Buffer_Type>()      // dgrad
+                                .Attr<double>("scale_factor"));
 
 }  // namespace jax
 }  // namespace transformer_engine

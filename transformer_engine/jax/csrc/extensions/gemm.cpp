@@ -188,19 +188,19 @@ Error_Type GemmInitV2FFI(Buffer_Type lhs, Buffer_Type lhs_scale_inv, Buffer_Type
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(GemmInitV2Handler, GemmInitV2FFI,
-                              FFI::Bind<FFI_Prepare>()
-                                  .Arg<Buffer_Type>()  // lhs
-                                  .Arg<Buffer_Type>()  // lhs_scale_inv
-                                  .Arg<Buffer_Type>()  // rhs
-                                  .Arg<Buffer_Type>()  // rhs_scale_inv
-                                  .Arg<Buffer_Type>()  // bias
-                                  .Arg<Buffer_Type>()  // alpha
-                                  .Arg<Buffer_Type>()  // beta
-                                  .Ret<Buffer_Type>()  // output
-                                  .Ret<Buffer_Type>()  // workspace
-                                  .Attr<GemmConfig>("config"),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(GemmInitV2Handler, GemmInitV2FFI,
+                            FFI::Bind<FFI_Prepare>()
+                                .Arg<Buffer_Type>()  // lhs
+                                .Arg<Buffer_Type>()  // lhs_scale_inv
+                                .Arg<Buffer_Type>()  // rhs
+                                .Arg<Buffer_Type>()  // rhs_scale_inv
+                                .Arg<Buffer_Type>()  // bias
+                                .Arg<Buffer_Type>()  // alpha
+                                .Arg<Buffer_Type>()  // beta
+                                .Ret<Buffer_Type>()  // output
+                                .Ret<Buffer_Type>()  // workspace
+                                .Attr<GemmConfig>("config"),
+                            FFI_CudaGraph_Traits);
 
 Error_Type CollectiveGemmInitFFI(Buffer_Type lhs, Buffer_Type lhs_scale_inv, Buffer_Type rhs,
                                  Buffer_Type rhs_scale_inv, Buffer_Type bias,
@@ -222,33 +222,33 @@ Error_Type CollectiveGemmInitFFI(Buffer_Type lhs, Buffer_Type lhs_scale_inv, Buf
                                   lhs_transposed, rhs_transposed});
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(CollectiveGemmInitHandler, CollectiveGemmInitFFI,
-                              FFI::Bind<FFI_Prepare>()
-                                  .Arg<Buffer_Type>()  // lhs
-                                  .Arg<Buffer_Type>()  // lhs_scale_inv
-                                  .Arg<Buffer_Type>()  // rhs
-                                  .Arg<Buffer_Type>()  // rhs_scale_inv
-                                  .Arg<Buffer_Type>()  // bias
-                                  .Arg<Buffer_Type>()  // gelu_input
-                                  .Arg<Buffer_Type>()  // alpha
-                                  .Arg<Buffer_Type>()  // beta
-                                  .Ret<Buffer_Type>()  // output
-                                  .Ret<Buffer_Type>()  // bias_grad
-                                  .Ret<Buffer_Type>()  // pre_gelu_out
-                                  .Ret<Buffer_Type>()  // workspace
-                                  .Attr<JAXX_Scaling_Mode>("scaling_mode")
-                                  .Attr<int64_t>("lhs_axis_boundary")
-                                  .Attr<int64_t>("rhs_axis_boundary")
-                                  .Attr<bool>("lhs_transposed")
-                                  .Attr<bool>("rhs_transposed")
-                                  .Attr<bool>("fuse_bias")
-                                  .Attr<bool>("fuse_gelu")
-                                  .Attr<bool>("grad")
-                                  .Attr<JAXX_Collective_Op>("collective_op")
+NVTE_JAX_DEFINE_FFI_HANDLER(CollectiveGemmInitHandler, CollectiveGemmInitFFI,
+                            FFI::Bind<FFI_Prepare>()
+                                .Arg<Buffer_Type>()  // lhs
+                                .Arg<Buffer_Type>()  // lhs_scale_inv
+                                .Arg<Buffer_Type>()  // rhs
+                                .Arg<Buffer_Type>()  // rhs_scale_inv
+                                .Arg<Buffer_Type>()  // bias
+                                .Arg<Buffer_Type>()  // gelu_input
+                                .Arg<Buffer_Type>()  // alpha
+                                .Arg<Buffer_Type>()  // beta
+                                .Ret<Buffer_Type>()  // output
+                                .Ret<Buffer_Type>()  // bias_grad
+                                .Ret<Buffer_Type>()  // pre_gelu_out
+                                .Ret<Buffer_Type>()  // workspace
+                                .Attr<JAXX_Scaling_Mode>("scaling_mode")
+                                .Attr<int64_t>("lhs_axis_boundary")
+                                .Attr<int64_t>("rhs_axis_boundary")
+                                .Attr<bool>("lhs_transposed")
+                                .Attr<bool>("rhs_transposed")
+                                .Attr<bool>("fuse_bias")
+                                .Attr<bool>("fuse_gelu")
+                                .Attr<bool>("grad")
+                                .Attr<JAXX_Collective_Op>("collective_op")
 #ifndef NVTE_WITH_CUBLASMP
-                              // enable CUDA graphs only when cuBLASMp is NOT enabled
-                              ,
-                              FFI_CudaGraph_Traits
+                            // enable CUDA graphs only when cuBLASMp is NOT enabled
+                            ,
+                            FFI_CudaGraph_Traits
 #endif
 );
 
@@ -397,20 +397,20 @@ Error_Type GemmV2FFI(cudaStream_t stream, Buffer_Type lhs, Buffer_Type lhs_scale
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(GemmV2Handler, GemmV2FFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // lhs
-                                  .Arg<Buffer_Type>()      // lhs_scale_inv
-                                  .Arg<Buffer_Type>()      // rhs
-                                  .Arg<Buffer_Type>()      // rhs_scale_inv
-                                  .Arg<Buffer_Type>()      // bias
-                                  .Arg<Buffer_Type>()      // alpha
-                                  .Arg<Buffer_Type>()      // beta
-                                  .Ret<Buffer_Type>()      // output
-                                  .Ret<Buffer_Type>()      // workspace
-                                  .Attr<GemmConfig>("config"),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(GemmV2Handler, GemmV2FFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // lhs
+                                .Arg<Buffer_Type>()      // lhs_scale_inv
+                                .Arg<Buffer_Type>()      // rhs
+                                .Arg<Buffer_Type>()      // rhs_scale_inv
+                                .Arg<Buffer_Type>()      // bias
+                                .Arg<Buffer_Type>()      // alpha
+                                .Arg<Buffer_Type>()      // beta
+                                .Ret<Buffer_Type>()      // output
+                                .Ret<Buffer_Type>()      // workspace
+                                .Attr<GemmConfig>("config"),
+                            FFI_CudaGraph_Traits);
 
 Error_Type GemmFFI(cudaStream_t stream, Buffer_Type lhs, Buffer_Type lhs_scale_inv, Buffer_Type rhs,
                    Buffer_Type rhs_scale_inv, Buffer_Type bias, Buffer_Type gelu_input,
@@ -447,31 +447,31 @@ Error_Type GemmFFI(cudaStream_t stream, Buffer_Type lhs, Buffer_Type lhs_scale_i
                               lhs_transposed, rhs_transposed});
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(GemmHandler, GemmFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // lhs
-                                  .Arg<Buffer_Type>()      // lhs_scale_inv
-                                  .Arg<Buffer_Type>()      // rhs
-                                  .Arg<Buffer_Type>()      // rhs_scale_inv
-                                  .Arg<Buffer_Type>()      // bias
-                                  .Arg<Buffer_Type>()      // gelu_input
-                                  .Arg<Buffer_Type>()      // alpha
-                                  .Arg<Buffer_Type>()      // beta
-                                  .Ret<Buffer_Type>()      // output
-                                  .Ret<Buffer_Type>()      // bias_grad
-                                  .Ret<Buffer_Type>()      // pre_gelu_out
-                                  .Ret<Buffer_Type>()      // workspace
-                                  .Attr<JAXX_Scaling_Mode>("scaling_mode")
-                                  .Attr<int64_t>("lhs_axis_boundary")
-                                  .Attr<int64_t>("rhs_axis_boundary")
-                                  .Attr<bool>("lhs_transposed")
-                                  .Attr<bool>("rhs_transposed")
-                                  .Attr<bool>("fuse_bias")
-                                  .Attr<bool>("fuse_gelu")
-                                  .Attr<bool>("grad")
-                                  .Attr<JAXX_Collective_Op>("collective_op"),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(GemmHandler, GemmFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // lhs
+                                .Arg<Buffer_Type>()      // lhs_scale_inv
+                                .Arg<Buffer_Type>()      // rhs
+                                .Arg<Buffer_Type>()      // rhs_scale_inv
+                                .Arg<Buffer_Type>()      // bias
+                                .Arg<Buffer_Type>()      // gelu_input
+                                .Arg<Buffer_Type>()      // alpha
+                                .Arg<Buffer_Type>()      // beta
+                                .Ret<Buffer_Type>()      // output
+                                .Ret<Buffer_Type>()      // bias_grad
+                                .Ret<Buffer_Type>()      // pre_gelu_out
+                                .Ret<Buffer_Type>()      // workspace
+                                .Attr<JAXX_Scaling_Mode>("scaling_mode")
+                                .Attr<int64_t>("lhs_axis_boundary")
+                                .Attr<int64_t>("rhs_axis_boundary")
+                                .Attr<bool>("lhs_transposed")
+                                .Attr<bool>("rhs_transposed")
+                                .Attr<bool>("fuse_bias")
+                                .Attr<bool>("fuse_gelu")
+                                .Attr<bool>("grad")
+                                .Attr<JAXX_Collective_Op>("collective_op"),
+                            FFI_CudaGraph_Traits);
 
 size_t GroupedGemmGetGroupSizes(cudaStream_t stream, size_t num_gemms, int32_t *dev_group_sizes,
                                 int32_t *host_group_sizes) {
@@ -525,12 +525,12 @@ Error_Type GroupedGemmD2HGroupSizesFFI(cudaStream_t stream, Buffer_Type group_si
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(GroupedGemmD2HGroupSizesHandler, GroupedGemmD2HGroupSizesFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // group_sizes
-                                  .Ret<Buffer_Type>()      // dummy_output
-                                  .Attr<int64_t>("num_gemms"));
+NVTE_JAX_DEFINE_FFI_HANDLER(GroupedGemmD2HGroupSizesHandler, GroupedGemmD2HGroupSizesFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // group_sizes
+                                .Ret<Buffer_Type>()      // dummy_output
+                                .Attr<int64_t>("num_gemms"));
 
 class JAXX_GroupedTensorWrapper {
  public:
@@ -1014,28 +1014,28 @@ Error_Type GroupedGemmV2FFI(cudaStream_t stream, Buffer_Type lhs_data, Buffer_Ty
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(GroupedGemmV2Handler, GroupedGemmV2FFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // lhs_data
-                                  .Arg<Buffer_Type>()      // lhs_sinv
-                                  .Arg<Buffer_Type>()      // rhs_data
-                                  .Arg<Buffer_Type>()      // rhs_sinv
-                                  .Arg<Buffer_Type>()      // bias
-                                  .Arg<Buffer_Type>()      // lhs_first_dims (G,) or empty (0,)
-                                  .Arg<Buffer_Type>()      // lhs_last_dims (G,) or empty (0,)
-                                  .Arg<Buffer_Type>()      // rhs_first_dims (G,) or empty (0,)
-                                  .Arg<Buffer_Type>()      // rhs_last_dims (G,) or empty (0,)
-                                  .Arg<Buffer_Type>()      // out_first_dims (G,) or empty (0,)
-                                  .Arg<Buffer_Type>()      // out_last_dims (G,) or empty (0,)
-                                  .Arg<Buffer_Type>()      // alpha
-                                  .Arg<Buffer_Type>()      // beta
-                                  .Ret<Buffer_Type>()      // output
-                                  .Ret<Buffer_Type>()      // cublas_workspace
-                                  .Ret<Buffer_Type>()      // setup_workspace
-                                  .Ret<Buffer_Type>()      // int64_workspace
-                                  .Attrs<GroupedGemmV2Config>(),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(GroupedGemmV2Handler, GroupedGemmV2FFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // lhs_data
+                                .Arg<Buffer_Type>()      // lhs_sinv
+                                .Arg<Buffer_Type>()      // rhs_data
+                                .Arg<Buffer_Type>()      // rhs_sinv
+                                .Arg<Buffer_Type>()      // bias
+                                .Arg<Buffer_Type>()      // lhs_first_dims (G,) or empty (0,)
+                                .Arg<Buffer_Type>()      // lhs_last_dims (G,) or empty (0,)
+                                .Arg<Buffer_Type>()      // rhs_first_dims (G,) or empty (0,)
+                                .Arg<Buffer_Type>()      // rhs_last_dims (G,) or empty (0,)
+                                .Arg<Buffer_Type>()      // out_first_dims (G,) or empty (0,)
+                                .Arg<Buffer_Type>()      // out_last_dims (G,) or empty (0,)
+                                .Arg<Buffer_Type>()      // alpha
+                                .Arg<Buffer_Type>()      // beta
+                                .Ret<Buffer_Type>()      // output
+                                .Ret<Buffer_Type>()      // cublas_workspace
+                                .Ret<Buffer_Type>()      // setup_workspace
+                                .Ret<Buffer_Type>()      // int64_workspace
+                                .Attrs<GroupedGemmV2Config>(),
+                            FFI_CudaGraph_Traits);
 
 Error_Type GroupedGemmFFI(cudaStream_t stream, Buffer_Type lhs_data, Buffer_Type lhs_sinv,
                           Buffer_Type rhs_data, Buffer_Type rhs_sinv, Buffer_Type bias,
@@ -1420,24 +1420,24 @@ Error_Type GroupedGemmFFI(cudaStream_t stream, Buffer_Type lhs_data, Buffer_Type
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(GroupedGemmHandler, GroupedGemmFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // lhs_data
-                                  .Arg<Buffer_Type>()      // lhs_sinv
-                                  .Arg<Buffer_Type>()      // rhs_data
-                                  .Arg<Buffer_Type>()      // rhs_sinv
-                                  .Arg<Buffer_Type>()      // bias
-                                  .Arg<Buffer_Type>()      // lhs_first_dims (G,) or empty (0,)
-                                  .Arg<Buffer_Type>()      // lhs_last_dims (G,) or empty (0,)
-                                  .Arg<Buffer_Type>()      // rhs_first_dims (G,) or empty (0,)
-                                  .Arg<Buffer_Type>()      // rhs_last_dims (G,) or empty (0,)
-                                  .Arg<Buffer_Type>()      // out_first_dims (G,) or empty (0,)
-                                  .Arg<Buffer_Type>()      // out_last_dims (G,) or empty (0,)
-                                  .Arg<Buffer_Type>()      // group_offset
-                                  .Ret<Buffer_Type>()      // output
-                                  .Ret<Buffer_Type>()      // workspace
-                                  .Attrs<GroupedGemmConfig>());
+NVTE_JAX_DEFINE_FFI_HANDLER(GroupedGemmHandler, GroupedGemmFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // lhs_data
+                                .Arg<Buffer_Type>()      // lhs_sinv
+                                .Arg<Buffer_Type>()      // rhs_data
+                                .Arg<Buffer_Type>()      // rhs_sinv
+                                .Arg<Buffer_Type>()      // bias
+                                .Arg<Buffer_Type>()      // lhs_first_dims (G,) or empty (0,)
+                                .Arg<Buffer_Type>()      // lhs_last_dims (G,) or empty (0,)
+                                .Arg<Buffer_Type>()      // rhs_first_dims (G,) or empty (0,)
+                                .Arg<Buffer_Type>()      // rhs_last_dims (G,) or empty (0,)
+                                .Arg<Buffer_Type>()      // out_first_dims (G,) or empty (0,)
+                                .Arg<Buffer_Type>()      // out_last_dims (G,) or empty (0,)
+                                .Arg<Buffer_Type>()      // group_offset
+                                .Ret<Buffer_Type>()      // output
+                                .Ret<Buffer_Type>()      // workspace
+                                .Attrs<GroupedGemmConfig>());
 
 }  // namespace jax
 }  // namespace transformer_engine
