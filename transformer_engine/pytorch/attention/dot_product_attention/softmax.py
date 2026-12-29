@@ -7,6 +7,7 @@
 # pylint: disable=unidiomatic-typecheck
 
 import os
+from collections import OrderedDict
 from typing import Callable, Optional
 import torch
 from torch import nn
@@ -296,11 +297,17 @@ scaled_aligned_causal_masked_softmax_forward.register_autograd(
 )
 
 
-_default_causal_mask = {}
+# Bound retained masks: dynamic sequence lengths otherwise pin one GPU tensor
+# per distinct shape for the process lifetime.
+_DEFAULT_CAUSAL_MASK_CACHE_MAX_ENTRIES = 8
+_DEFAULT_CAUSAL_MASK_CACHE_MAX_BYTES = 256 * 1024 * 1024
+_default_causal_mask = OrderedDict()
+_default_causal_mask_cache_bytes = 0
 
 
 def _get_default_causal_mask(mask_type: str, sq: int, sk: int) -> torch.Tensor:
     """Return the causal upper triangular mask for softmax input"""
+    global _default_causal_mask_cache_bytes
 
     def _get_mask():
         diagonal_offset = sk - sq + 1 if "bottom_right" in mask_type else 1
@@ -311,9 +318,23 @@ def _get_default_causal_mask(mask_type: str, sq: int, sk: int) -> torch.Tensor:
     if is_in_onnx_export_mode():
         return _get_mask()
     matrix_identifiers = (mask_type, sq, sk)
-    if matrix_identifiers not in _default_causal_mask:
-        _default_causal_mask[matrix_identifiers] = _get_mask()
-    return _default_causal_mask[matrix_identifiers]
+    mask = _default_causal_mask.get(matrix_identifiers)
+    if mask is not None:
+        _default_causal_mask.move_to_end(matrix_identifiers)
+        return mask
+    mask = _get_mask()
+    mask_bytes = mask.numel() * mask.element_size()
+    if mask_bytes > _DEFAULT_CAUSAL_MASK_CACHE_MAX_BYTES:
+        return mask
+    _default_causal_mask[matrix_identifiers] = mask
+    _default_causal_mask_cache_bytes += mask_bytes
+    while (
+        len(_default_causal_mask) > _DEFAULT_CAUSAL_MASK_CACHE_MAX_ENTRIES
+        or _default_causal_mask_cache_bytes > _DEFAULT_CAUSAL_MASK_CACHE_MAX_BYTES
+    ):
+        _, evicted = _default_causal_mask.popitem(last=False)
+        _default_causal_mask_cache_bytes -= evicted.numel() * evicted.element_size()
+    return mask
 
 
 class FusedScaleMaskSoftmax(nn.Module):
