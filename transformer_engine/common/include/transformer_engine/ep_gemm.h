@@ -108,7 +108,7 @@ typedef struct {
  *                                        expert 0's start (0), then each expert's padded row end.
  *                                        expert_token_offsets[1:] must start 16-byte aligned. The
  *                                        last entry is the padded row total after any overflow
- *                                        drop. Eager mode: nvte_ep_prepare writes the starts.
+ *                                        drop. Eager mode: nvte_ep_prepare writes both.
  *  \param[out]    total_recv_tokens      [1] int64 receive total before any overflow drop, or null.
  *                                        Optional in capacity mode. In eager mode request the
  *                                        total from nvte_ep_prepare and pass null here.

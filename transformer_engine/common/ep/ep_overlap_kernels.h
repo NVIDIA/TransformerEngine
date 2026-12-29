@@ -20,7 +20,7 @@ constexpr int32_t kFillMinusOne = -1;
 constexpr int32_t kFillOne = 0x3F800000;
 
 // The writes of one launch before a GEMM call: fills of 32-bit words (flags, counters and other
-// words the kernels read) and, optionally, the final expert layout and the requant offsets.
+// words the kernels read) and, optionally, the requant offsets.
 struct WorkspaceInit {
   static constexpr int kMaxFills = 8;
   struct Fill {
@@ -32,13 +32,9 @@ struct WorkspaceInit {
   int num_fills = 0;
 
   // The caller's expert_token_offsets [num_experts + 1] int64: expert 0's start (0), then the row
-  // ends. Set to finish the layout and the requant offsets below.
+  // ends. Set to derive the requant offsets below.
   int64_t* expert_offsets = nullptr;
   int num_experts = 0;
-  // Optional [num_experts] int64 padded counts. The launch writes the final post-drop num total
-  // recv tokens, expert_offsets[num_experts] = expert_offsets[num_experts - 1] +
-  // padded_counts[num_experts - 1].
-  const int64_t* padded_counts = nullptr;
   // Optional [num_experts + 1] int64 element offsets of the requant grouped tensor:
   // expert_offsets * requant_cols.
   int64_t* requant_offsets = nullptr;
