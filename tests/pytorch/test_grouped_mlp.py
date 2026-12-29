@@ -4593,9 +4593,7 @@ class _FakeSingleGroupedDistWeight(GroupedTensor):
         return self.wgrad_scratch
 
 
-def _make_fake_single_grouped_dist_weight(
-    op, num_gemms, *, fwd_scale, bwd_scale, gather_quantized
-):
+def _make_fake_single_grouped_dist_weight(op, num_gemms, *, fwd_scale, bwd_scale, gather_quantized):
     """Replace ``op.weight`` with a fake DistributedWeight GroupedTensor owning half the experts."""
     full_data = (
         op.weight.rowwise_data.view(num_gemms, op.out_features, op.in_features).detach().clone()
@@ -4913,7 +4911,7 @@ class TestGroupedMLPDistributedWeight:
                         leader._full_data = (leader._full_data * 0.5).contiguous()
                         ref_fc.weight.rowwise_data.copy_(leader._full_data.view(-1))
 
-            x = (torch.rand((total_tokens, hidden_size), dtype=dtype, device=device) - 0.5)
+            x = torch.rand((total_tokens, hidden_size), dtype=dtype, device=device) - 0.5
             x.requires_grad_(True)
             ref_x = x.detach().clone().requires_grad_(True)
             probs = torch.rand((total_tokens,), dtype=dtype, device=device)
@@ -5002,9 +5000,7 @@ class TestGroupedMLPDistributedWeight:
             lambda _w: [bad_num, bad_num],
         )
         with pytest.raises(RuntimeError, match="expected 1 GroupedTensor"):
-            grouped_mlp_module._materialize_single_grouped(
-                bad_num, for_backward=False, label="FC1"
-            )
+            grouped_mlp_module._materialize_single_grouped(bad_num, for_backward=False, label="FC1")
         # BF16 path rejects non-BF16 gathered single grouped weight
         ops = _bf16_mlp_ops(num_groups=2, single_grouped_weight=True)
         fp32_gt = GroupedTensor.make_grouped_tensor_from_rowwise_data(
