@@ -174,9 +174,6 @@ else
   # The bitwise reproducibility test needs a deterministic group; only that test runs in it.
   NVTE_EP_DETERMINISTIC=1 NVTE_EP_TEST_FILTER=test_moe_overlap_op_bitwise \
     run_pass "overlap_deterministic" 0 0 0 1 0 1
-  # An NCCL EP SM-count variable set at bootstrap is rejected; only that test runs, with no fused op.
-  NCCL_EP_DISPATCH_SMS=16 NVTE_EP_TEST_FILTER=test_moe_overlap_rejects_sm_env \
-    run_pass "overlap_sm_env" 0 0 0 1 0 1
 fi
 
 finish

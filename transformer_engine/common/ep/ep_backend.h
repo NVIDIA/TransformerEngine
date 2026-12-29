@@ -100,11 +100,6 @@ class EPBackend {
 
   const NVTEEpGroupConfig& group_config() const { return group_config_; }
 
-  // The first of NCCL_EP_COMM_SMS, NCCL_EP_DISPATCH_SMS, NCCL_EP_COMBINE_SMS,
-  // NCCL_EP_DISPATCH_BWD_SMS and NCCL_EP_COMBINE_BWD_SMS set at bootstrap, or null. The group
-  // applies it over the SM counts of group_config().
-  const char* sm_count_env() const { return sm_count_env_; }
-
   // Whether the group uses the scan metadata exchange: a deterministic group with overlap, or
   // NCCL_EP_HT_AG_SCAN_MODE on at bootstrap. The dispatch then does not count the routing or write
   // the expert layout itself.
@@ -143,7 +138,6 @@ class EPBackend {
   ncclEpGroup_t ep_group_{nullptr};
   ncclComm_t ep_comm_{nullptr};
   NVTEEpGroupConfig group_config_{};
-  const char* sm_count_env_{nullptr};
   bool scan_metadata_{false};
   // Cap on concurrent fused-EP SMs and the combine reduce's reservation beside the GEMM.
   int ep_sm_count_{0};
