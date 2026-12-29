@@ -506,6 +506,35 @@ def test_stochastic_rounding_picks_an_adjacent_fp4_value(
     check_adjacent(q, s, amax, x)
     check_adjacent(q_t, s_t, amax_t, x.t().contiguous())
 
+    # Two quantizes captured in a CUDA graph must draw as two eager calls from the same generator
+    # state do, which checks each call's offset within the graph, and the next replay must draw
+    # anew. The seed has its top bit set, so it must reach the kernel intact both by value (eager)
+    # and through a pointer (replay).
+    quantizer = NVFP4Quantizer(
+        stochastic_rounding=True, with_2d_quantization=use_2D, row_scaled_nvfp4=row_scaled
+    )
+    outs = [quantizer.make_empty((M, N), dtype=x_dtype, device=device) for _ in range(2)]
+
+    def quantize_pair() -> None:
+        for out in outs:
+            out.quantize_(x)
+
+    def data() -> List[torch.Tensor]:
+        return [torch.cat([o._rowwise_data.view(-1), o._columnwise_data.view(-1)]) for o in outs]
+
+    torch.cuda.manual_seed(2**63 + seed)
+    quantize_pair()
+    eager = data()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        quantize_pair()
+    torch.cuda.manual_seed(2**63 + seed)
+    graph.replay()
+    replay = data()
+    graph.replay()
+    assert all(map(torch.equal, replay, eager)), "replayed draws differ from the eager calls'"
+    assert not torch.equal(data()[0], replay[0]), "graph replays reuse the same draws"
+
 
 @pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
 def test_grouped_row_scaled_stochastic_rounding_capture_redraws() -> None:
