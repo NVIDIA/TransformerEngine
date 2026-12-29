@@ -181,11 +181,10 @@ class _AttentionGraph:
             else params["max_seqlen_kv"]
         )
         self.total_q, self.total_kv = self.sq, self.skv
-        # Packed token capacity bounds the gradient buffers. Only a single
-        # sequence needs to fit along the other axis of the dS workspace.
+        # cuDNN sizes dS by the packed KV rows and the longest query sequence.
         if backward and capability == (10, 7) and self._use_sm107_gqa_buckets():
             self.graph_b = 4
-            # Reuse three graphs across packs with different length distributions.
+            # Group packs into three capacity pairs to limit graph rebuilds.
             longest = params["max_seqlen_q"]
             if longest <= 27 * 1024 and self.tq <= 54 * 1024:
                 self.sq = self.skv = 27 * 1024
@@ -197,7 +196,7 @@ class _AttentionGraph:
         self.tensors = {}
 
     def _use_sm107_gqa_buckets(self):
-        """Limit the smaller graph sizes to packed causal BF16 self-attention."""
+        """Check eligibility for packed BF16 GQA backward on SM107."""
         p = self.params
         if self.fp8 or p.get("fake_dtype") != torch.bfloat16:
             return False
