@@ -4616,7 +4616,7 @@ def _make_fake_single_grouped_dist_weight(op, num_gemms, *, fwd_scale, bwd_scale
     param.main_grad = torch.zeros(
         (owned, op.out_features, op.in_features), dtype=torch.float32, device=full_data.device
     )
-    param.wgrad_scratch = torch.full_like(full_data, 1234.0)
+    param.wgrad_scratch = torch.full_like(full_data, 1234.0, dtype=param.main_grad.dtype)
     param.grad_buffer_calls = 0
     param.grad_added_to_main_grad = False
     param.calls = {"fwd": 0, "bwd": 0, "finalize": 0}
@@ -4868,11 +4868,18 @@ class TestGroupedMLPDistributedWeight:
             glu_interleave_size,
             dtype,
             device,
+            accumulate_into_main_grad=True,
             single_grouped_weight=True,
         )
         with torch.no_grad():
             ref_fc1.weight.rowwise_data.copy_(fc1.weight.rowwise_data)
             ref_fc2.weight.rowwise_data.copy_(fc2.weight.rowwise_data)
+        for ref_fc in (ref_fc1, ref_fc2):
+            ref_fc.weight.main_grad = torch.zeros(
+                (group_size * ref_fc.out_features, ref_fc.in_features),
+                dtype=torch.float32,
+                device=device,
+            )
 
         fc1_leader = _make_fake_single_grouped_dist_weight(
             fc1,
@@ -4891,7 +4898,7 @@ class TestGroupedMLPDistributedWeight:
 
         mxfp8_recipe = make_recipe("mxfp8")
         outer = make_recipe(outer_recipe) if outer_recipe is not None else None
-        tols = dtype_tols(dtype)
+        fp32_tols = dtype_tols(torch.float32)
         owned = fc1_leader._owned
 
         def _run(mod, inp, probs_in, dy_in):
@@ -4934,13 +4941,17 @@ class TestGroupedMLPDistributedWeight:
             torch.testing.assert_close(
                 x.grad, _DIST_FC1_BWD_SCALE * _DIST_FC2_BWD_SCALE * ref_x.grad, rtol=0, atol=0
             )
-            ref_fc2_grad = ref_fc2.weight.grad.view(group_size, fc2.out_features, fc2.in_features)
-            ref_fc1_grad = ref_fc1.weight.grad.view(group_size, fc1.out_features, fc1.in_features)
-            torch.testing.assert_close(fc2_leader.main_grad.to(dtype), ref_fc2_grad[:owned], **tols)
+            ref_fc2_grad = ref_fc2.weight.main_grad.view(
+                group_size, fc2.out_features, fc2.in_features
+            )
+            ref_fc1_grad = ref_fc1.weight.main_grad.view(
+                group_size, fc1.out_features, fc1.in_features
+            )
+            torch.testing.assert_close(fc2_leader.main_grad, ref_fc2_grad[:owned], **fp32_tols)
             torch.testing.assert_close(
-                fc1_leader.main_grad.to(dtype),
+                fc1_leader.main_grad,
                 _DIST_FC2_BWD_SCALE * ref_fc1_grad[:owned],
-                **tols,
+                **fp32_tols,
             )
 
     def test_distributed_single_grouped_weight_validation(self, monkeypatch) -> None:
