@@ -132,7 +132,18 @@ constexpr int kThreadsPerBlock = 256;  // Thread block size, 8 warps in total
 static_assert(kNVecIn % kNVecSMem == 0, "kNVecIn must be divisible by kNVecSMem");
 static_assert(kNVecOut % kNVecSMem == 0, "kNVecOut must be divisible by kNVecSMem");
 constexpr int kSMemRow = kTileDim;
-constexpr int kSMemCol = (kTileDim / kNVecSMem) + 1;
+constexpr int kSMemCol = (kTileDim / kNVecSMem);
+
+template <typename SMemVec>
+__device__ __forceinline__ int smem_swizzle_col(int r, int c) {
+  static_assert(sizeof(SMemVec) == 4 || sizeof(SMemVec) == 8,
+                "smem_swizzle_col expects 4B (fp16/bf16) or 8B (fp32) SMemVec");
+  if constexpr (sizeof(SMemVec) == 4) {
+    return c ^ ((((r >> 4) & 7) ^ ((c >> 5) & 1)) << 2);
+  } else {
+    return c ^ ((((r >> 4) & 7) ^ ((c >> 4) & 3)) << 1);
+  }
+}
 constexpr int kSMemSize = kSMemRow * kSMemCol * kNVecSMem;
 constexpr int kNumThreadsLoad = kTileDim / kNVecIn;
 constexpr int kNumThreadsStore = kTileDim / kNVecOut;
@@ -193,12 +204,16 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
           input_vec.input_type.clear();
         }
       }
-      // Step 1.2: Write to shared memory
+      // Step 1.2: Write to shared memory (16B-aligned chunks for STS.128)
+      SMemVec* smem_row = &smem[r_s * kSMemCol];
+      constexpr int kChunkIn = (sizeof(SMemVec) == 4) ? 4 : 2;
 #pragma unroll
-      for (int i = 0; i < kNVecIn / kNVecSMem; ++i) {
-        int c = c_s + i;
-        int r = r_s;
-        smem[r * kSMemCol + c] = input_vec.smem_type.data.elt[i];
+      for (int b = 0; b < kNVecIn / kNVecSMem; b += kChunkIn) {
+        const int c_base = smem_swizzle_col<SMemVec>(r_s, c_s + b);
+#pragma unroll
+        for (int j = 0; j < kChunkIn; ++j) {
+          smem_row[c_base + j] = input_vec.smem_type.data.elt[b + j];
+        }
       }
       // Step 1.3: Update input address, row index of shared memory, (and row index of global memory for not aligned case)
       input_g += stride_g;
@@ -235,12 +250,16 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
 #pragma unroll
     for (int iter = 0; iter < num_iterations; ++iter) {
       SMemVec smem_vec[kNVecOut / kNVecSMem];
-      // Step 2.1: Load from shared memory to registers
+      // Step 2.1: Load from shared memory to registers (16B-aligned chunks for LDS.128)
+      const SMemVec* smem_row = &smem[r_s * kSMemCol];
+      constexpr int kChunkOut = (sizeof(SMemVec) == 4) ? 4 : 2;
 #pragma unroll
-      for (int i = 0; i < kNVecOut / kNVecSMem; ++i) {
-        int c = c_s + i;
-        int r = r_s;
-        smem_vec[i] = smem[r * kSMemCol + c];
+      for (int b = 0; b < kNVecOut / kNVecSMem; b += kChunkOut) {
+        const int c_base = smem_swizzle_col<SMemVec>(r_s, c_s + b);
+#pragma unroll
+        for (int j = 0; j < kChunkOut; ++j) {
+          smem_vec[b + j] = smem_row[c_base + j];
+        }
       }
       // Step 2.2: Compute local amax
       CType amax = 0;
@@ -327,11 +346,12 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
     for (int iter = 0; iter < num_iterations; ++iter) {
       SMemVec smem_vec[kNVecOut];
       // Step 3.1: Load from shared memory to registers
+      // r_s = (threadIdx.x % 8) * 16 and i in [0, 16), so (r_s + i) >> 4 is constant in this loop.
+      const int c_swz = smem_swizzle_col<SMemVec>(r_s, c_s);
+      const SMemVec* smem_col = &smem[r_s * kSMemCol + c_swz];
 #pragma unroll
       for (int i = 0; i < kNVecOut; ++i) {
-        int r = r_s + i;
-        int c = c_s;
-        smem_vec[i] = smem[r * kSMemCol + c];
+        smem_vec[i] = smem_col[i * kSMemCol];
       }
 #pragma unroll
       for (int smem_idx = 0; smem_idx < kNVecSMem; ++smem_idx) {
