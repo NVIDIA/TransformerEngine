@@ -241,7 +241,9 @@ void nvfp4_2d_multi_tensor_transpose(std::vector<at::Tensor> rowwise_data_list,
                                      std::vector<at::Tensor> columnwise_data_list,
                                      std::vector<at::Tensor> rowwise_scale_inv_list,
                                      std::vector<at::Tensor> columnwise_scale_inv_list,
-                                     std::vector<int64_t> M_list, std::vector<int64_t> K_list) {
+                                     std::vector<int64_t> M_list, std::vector<int64_t> K_list,
+                                     std::vector<std::optional<at::Tensor>> amax_rowwise_list,
+                                     std::vector<std::optional<at::Tensor>> amax_columnwise_list) {
   init_extension();
 
   const size_t num_tensors = rowwise_data_list.size();
@@ -250,16 +252,33 @@ void nvfp4_2d_multi_tensor_transpose(std::vector<at::Tensor> rowwise_data_list,
   NVTE_CHECK(columnwise_scale_inv_list.size() == num_tensors, "Tensor list size mismatch");
   NVTE_CHECK(M_list.size() == num_tensors, "M_list size mismatch");
   NVTE_CHECK(K_list.size() == num_tensors, "K_list size mismatch");
+  const bool has_amax = !amax_rowwise_list.empty() || !amax_columnwise_list.empty();
+  if (has_amax) {
+    NVTE_CHECK(amax_rowwise_list.size() == num_tensors, "amax_rowwise_list size mismatch");
+    NVTE_CHECK(amax_columnwise_list.size() == num_tensors, "amax_columnwise_list size mismatch");
+  }
 
   if (num_tensors == 0) {
     return;
   }
 
-  auto stream = at::cuda::getCurrentCUDAStream();
+  std::vector<TensorWrapper> rowwise_data_wrappers, columnwise_data_wrappers;
+  std::vector<TensorWrapper> rowwise_scale_wrappers, columnwise_scale_wrappers;
+  std::vector<TensorWrapper> amax_rowwise_wrappers, amax_columnwise_wrappers;
+  std::vector<NVTETensor> rowwise_data_ptrs(num_tensors), columnwise_data_ptrs(num_tensors);
+  std::vector<NVTETensor> rowwise_scale_ptrs(num_tensors), columnwise_scale_ptrs(num_tensors);
+  std::vector<NVTETensor> amax_rowwise_ptrs(num_tensors, nullptr);
+  std::vector<NVTETensor> amax_columnwise_ptrs(num_tensors, nullptr);
+  std::vector<size_t> M_sizes(num_tensors), K_sizes(num_tensors);
 
-  // Process each tensor - the main benefit is reduced Python overhead
-  // by doing the iteration in C++ rather than Python
-  constexpr size_t TILE_SIZE = 16;
+  rowwise_data_wrappers.reserve(num_tensors);
+  columnwise_data_wrappers.reserve(num_tensors);
+  rowwise_scale_wrappers.reserve(num_tensors);
+  columnwise_scale_wrappers.reserve(num_tensors);
+  if (has_amax) {
+    amax_rowwise_wrappers.reserve(num_tensors);
+    amax_columnwise_wrappers.reserve(num_tensors);
+  }
 
   for (size_t i = 0; i < num_tensors; ++i) {
     const auto& rowwise_data = rowwise_data_list[i];
@@ -269,37 +288,56 @@ void nvfp4_2d_multi_tensor_transpose(std::vector<at::Tensor> rowwise_data_list,
     const int64_t M = M_list[i];
     const int64_t K = K_list[i];
 
-    // Transpose data: [M, K/2] -> [K, M/2]
+    NVTE_CHECK(M >= 0 && K >= 0 && M % 2 == 0 && K % 2 == 0,
+               "NVFP4 transpose requires non-negative even M and K, got (", M, ", ", K, ").");
     const auto data_shape = getTensorShape(rowwise_data);
     NVTE_CHECK(data_shape.size() == 2, "NVFP4 data must be 2D.");
     const size_t M_packed = static_cast<size_t>(M) / 2;
     const size_t K_packed = data_shape[1];
 
-    auto input_cu = makeTransformerEngineTensor(
+    rowwise_data_wrappers.emplace_back(makeTransformerEngineTensor(
         rowwise_data.data_ptr(), std::vector<size_t>{static_cast<size_t>(M), K_packed},
-        DType::kByte);
-    auto output_cu = makeTransformerEngineTensor(
+        DType::kByte));
+    columnwise_data_wrappers.emplace_back(makeTransformerEngineTensor(
         columnwise_data.data_ptr(), std::vector<size_t>{static_cast<size_t>(K), M_packed},
-        DType::kByte);
-    nvte_nvfp4_data_transpose(input_cu.data(), output_cu.data(), stream);
-
-    // Transpose scales
-    const size_t M_tiles = (static_cast<size_t>(M) + TILE_SIZE - 1) / TILE_SIZE;
-    const size_t K_tiles = (static_cast<size_t>(K) + TILE_SIZE - 1) / TILE_SIZE;
+        DType::kByte));
+    rowwise_data_ptrs[i] = rowwise_data_wrappers.back().data();
+    columnwise_data_ptrs[i] = columnwise_data_wrappers.back().data();
 
     const auto scale_in_shape = getTensorShape(rowwise_scale_inv);
     const auto scale_out_shape = getTensorShape(columnwise_scale_inv);
-
-    auto scale_input_cu = makeTransformerEngineTensor(
+    NVTE_CHECK(scale_in_shape.size() == 2 && scale_out_shape.size() == 2,
+               "NVFP4 scale_inv must be 2D.");
+    rowwise_scale_wrappers.emplace_back(makeTransformerEngineTensor(
         rowwise_scale_inv.data_ptr(), std::vector<size_t>{scale_in_shape[0], scale_in_shape[1]},
-        DType::kByte);
-    auto scale_output_cu = makeTransformerEngineTensor(
+        DType::kByte));
+    columnwise_scale_wrappers.emplace_back(makeTransformerEngineTensor(
         columnwise_scale_inv.data_ptr(),
-        std::vector<size_t>{scale_out_shape[0], scale_out_shape[1]}, DType::kByte);
+        std::vector<size_t>{scale_out_shape[0], scale_out_shape[1]}, DType::kByte));
+    rowwise_scale_ptrs[i] = rowwise_scale_wrappers.back().data();
+    columnwise_scale_ptrs[i] = columnwise_scale_wrappers.back().data();
 
-    nvte_nvfp4_scale_transpose(scale_input_cu.data(), scale_output_cu.data(), M_tiles, K_tiles,
-                               stream);
+    if (has_amax) {
+      NVTE_CHECK(amax_rowwise_list[i].has_value() == amax_columnwise_list[i].has_value(),
+                 "amax_rowwise_list and amax_columnwise_list must both be set or both be None.");
+      if (amax_rowwise_list[i].has_value()) {
+        amax_rowwise_wrappers.emplace_back(makeTransformerEngineTensor(*amax_rowwise_list[i]));
+        amax_columnwise_wrappers.emplace_back(
+            makeTransformerEngineTensor(*amax_columnwise_list[i]));
+        amax_rowwise_ptrs[i] = amax_rowwise_wrappers.back().data();
+        amax_columnwise_ptrs[i] = amax_columnwise_wrappers.back().data();
+      }
+    }
+
+    M_sizes[i] = static_cast<size_t>(M);
+    K_sizes[i] = static_cast<size_t>(K);
   }
+
+  nvte_nvfp4_2d_multi_tensor_transpose(
+      rowwise_data_ptrs.data(), columnwise_data_ptrs.data(), rowwise_scale_ptrs.data(),
+      columnwise_scale_ptrs.data(), has_amax ? amax_rowwise_ptrs.data() : nullptr,
+      has_amax ? amax_columnwise_ptrs.data() : nullptr, M_sizes.data(), K_sizes.data(), num_tensors,
+      at::cuda::getCurrentCUDAStream());
 }
 
 }  // namespace pytorch

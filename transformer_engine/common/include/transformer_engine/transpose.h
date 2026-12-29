@@ -204,6 +204,35 @@ void nvte_nvfp4_data_transpose(const NVTETensor input, NVTETensor output, cudaSt
 void nvte_nvfp4_scale_transpose(const NVTETensor input, NVTETensor output, size_t M_tiles,
                                 size_t K_tiles, cudaStream_t stream);
 
+/*! \brief Multi-tensor fused NVFP4 2D transpose of packed data, scales, and optional amaxes.
+ *
+ *  Transposes packed 2D NVFP4 rowwise data ([M, K/2] -> [K, M/2]) and 16x16 tile scales
+ *  ([M_padded, scale_in_stride] -> [K_padded, scale_out_stride]), and optionally copies each
+ *  tensor's scalar rowwise amax to its columnwise amax, in batched multi-tensor kernel launches.
+ *  Per-tensor metadata is passed as kernel parameters so calls are CUDA-graph capturable without
+ *  device workspace allocations.
+ *
+ *  \param[in]     rowwise_data          Packed rowwise FP4 data [M, K/2], uint8.
+ *  \param[out]    columnwise_data       Packed columnwise FP4 data [K, M/2], uint8.
+ *  \param[in]     rowwise_scale_inv     Rowwise scale inverse [M_padded, scale_in_stride], uint8.
+ *  \param[out]    columnwise_scale_inv  Columnwise scale inverse [K_padded, scale_out_stride], uint8.
+ *  \param[in]     amax_rowwise          Optional rowwise scalar amaxes [1], float32 (array or
+ *                                       individual entries may be NULL).
+ *  \param[out]    amax_columnwise       Optional columnwise scalar amaxes [1], float32 (required
+ *                                       where corresponding amax_rowwise entry is non-NULL).
+ *  \param[in]     M                     Logical row counts for each tensor (even).
+ *  \param[in]     K                     Logical column counts for each tensor (even).
+ *  \param[in]     num_tensors           Number of tensors.
+ *  \param[in]     stream                CUDA stream.
+ */
+void nvte_nvfp4_2d_multi_tensor_transpose(const NVTETensor* rowwise_data,
+                                          NVTETensor* columnwise_data,
+                                          const NVTETensor* rowwise_scale_inv,
+                                          NVTETensor* columnwise_scale_inv,
+                                          const NVTETensor* amax_rowwise,
+                                          NVTETensor* amax_columnwise, const size_t* M,
+                                          const size_t* K, size_t num_tensors, cudaStream_t stream);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
