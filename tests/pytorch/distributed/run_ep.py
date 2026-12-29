@@ -2421,11 +2421,21 @@ class TestMoeEpSequential(_EpTestCase):
                         x.grad = None
                         probs.grad = None
                         with te.autocast(enabled=True, recipe=recipe):
-                            outputs[mb] = model(x, ids, probs, ids)
+                            outputs[mb] = model(x, ids, probs, ids, is_first_microbatch=mb == 0)
                             outputs[mb].backward(dy)
 
-                graph = self._capture(step)
+                preparations = []
+                prepare = tex.ep_mxfp8_weight_operands
+
+                def record(*args):
+                    if torch.cuda.is_current_stream_capturing():
+                        preparations.append(args[0])
+                    return prepare(*args)
+
+                with mock.patch.object(tex, "ep_mxfp8_weight_operands", record):
+                    graph = self._capture(step)
                 try:
+                    self.assertEqual(len(preparations), 2)  # One each for FC1 and FC2.
                     self._assert_fusion(model, True)
                     # Run every replay and snapshot its results first; assert afterward. Both the
                     # replayed graph and the unfused reference are collective, so an assertion that
@@ -2517,6 +2527,88 @@ class TestMoeEpSequential(_EpTestCase):
                 finally:
                     graph.reset()
                     torch.cuda.synchronize()
+
+    @_eager_test_include
+    @_mxfp8_align_test
+    @_overlap_test
+    def test_moe_overlap_weight_cache(self):
+        """Two outstanding forwards share expert operands, with independent FC refreshes."""
+        if len(_overlap_recipes()) < 2:
+            self.skipTest("MXFP8 FusedMoE does not support these shapes")
+        recipe = MXFP8BlockScaling()
+        config = self._overlap_config(recipe)
+        if torch.cuda.get_device_capability() == (10, 7) and config.recv_capacity_per_rank == 256:
+            self.skipTest("SM 10.7 MXFP8 main_grad weight gradients need more than 256 rows")
+        calls = self._moe_calls(2)
+        buffers = [self._make_buffer_from_config(config) for _ in calls]
+
+        def run(model, flags):
+            pending = []
+            for p in model.parameters():
+                p.main_grad = torch.zeros(p.size(), dtype=torch.float32, device=self.cfg.device)
+                p.grad_added_to_main_grad = False
+            for (tokens, indices, weights, grad), first, buffer in zip(calls, flags, buffers):
+                # Each pending backward consumes its own dispatch routing state.
+                model[0].buffer = model[-1].buffer = buffer
+                x = tokens.clone().requires_grad_()
+                probs = weights.clone().requires_grad_()
+                with te.autocast(recipe=recipe):
+                    y = model(x, indices, probs, indices, is_first_microbatch=first)
+                pending.append((x, probs, y, grad))
+            for _, _, y, grad in reversed(pending):
+                y.backward(grad)
+            return (
+                [(y.detach(), x.grad, probs.grad) for x, probs, y, _ in pending],
+                [p.main_grad.clone() for p in model.parameters()],
+            )
+
+        def update_fc1(model):
+            weight = model[1].weight
+            with torch.no_grad():
+                if weight.quantizer is not None:
+                    weight.scale_inv.add_(1)
+                    weight.columnwise_scale_inv.add_(1)
+                else:
+                    weight.rowwise_data.mul_(2)
+
+        for primary in (False, True):
+            with self.subTest(primary=primary):
+                with te.quantized_model_init(enabled=primary, recipe=recipe):
+                    model = te_ops.Sequential(
+                        *self._moe_ops(
+                            config,
+                            buffers[0],
+                            accumulate_into_main_grad=True,
+                        )
+                    )
+                self._scale_weights(model)
+                reference = run(model, (None, None))
+                prepare = mock.Mock(wraps=tex.ep_mxfp8_weight_operands)
+                with mock.patch.object(tex, "ep_mxfp8_weight_operands", prepare):
+                    cached = run(model, (True, False))
+                    counts = [prepare.call_count]
+                    # Refresh only FC1 after an in-place change to its source buffer.
+                    update_fc1(model)
+                    updated = run(model, (False, False))
+                    counts.append(prepare.call_count)
+                    self._scale_weights(model, seed=7)
+                    next_step = run(model, (True, False))
+                    counts.append(prepare.call_count)
+                self._scale_weights(model)
+                update_fc1(model)
+                updated_reference = run(model, (None, None))
+                self._scale_weights(model, seed=7)
+                next_reference = run(model, (None, None))
+
+                self._assert_fusion(model, True)
+                self.assertEqual(counts, [2, 3, 5])
+                self.assertTrue(all(p.grad_added_to_main_grad for p in model.parameters()))
+                for got, expected in (
+                    (cached, reference),
+                    (updated, updated_reference),
+                    (next_step, next_reference),
+                ):
+                    self._assert_moe_close(got, expected, in_norm=True)
 
     @_eager_test_include
     @_mxfp8_align_test

@@ -10,6 +10,7 @@ from typing import Any, Optional
 
 import torch
 
+from transformer_engine.pytorch.ops.basic import BasicLinear, GroupedLinear
 from transformer_engine.pytorch.ops.op import BasicOperation, FusibleOperation
 from transformer_engine.pytorch.ops.fuser import OperationFuser
 
@@ -177,6 +178,7 @@ class Sequential(torch.nn.Module):
         input: torch.Tensor,  # pylint: disable=redefined-builtin
         *extra_inputs: torch.Tensor,
         op_kwargs: Optional[dict[torch.nn.Module | int, dict[str, Any]]] = None,
+        is_first_microbatch: Optional[bool] = None,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         """Forward pass.
 
@@ -185,14 +187,31 @@ class Sequential(torch.nn.Module):
             Only fusible operations can be targeted, for example to pass
             preallocated output or grad input buffers to a grouped linear
             or grouped MLP.
+        is_first_microbatch : bool, optional
+            Enable MXFP8 or NVFP4 weight caching for BasicLinear and GroupedLinear,
+            including their fused implementations. Pass True on the first
+            microbatch after a weight update or rematerialization and False
+            for later microbatches with the same weights. High-precision
+            weights cache their quantization. Primary quantized weights retain
+            compact scales and cache separate GEMM-swizzled scales. The
+            default (None) disables caching. Per-op values in op_kwargs
+            override this default, including an explicit None. This does
+            not change gradient accumulation. During CUDA graph capture,
+            the first use records weight preparation for every replay. With
+            CUDA Python bindings, later microbatches on the same stream in
+            that capture can reuse the result. Separate captures never share
+            operands. Compilation disables caching.
         """
+
+        if is_first_microbatch is not None and not isinstance(is_first_microbatch, bool):
+            raise TypeError("is_first_microbatch must be a bool or None")
 
         # Create module groups if needed
         if self._module_groups is None:
             self._module_groups = self._make_module_groups(self._modules.values())
 
         # Route op kwargs to each module group's basic ops
-        group_op_kwargs = self._resolve_op_kwargs(op_kwargs)
+        group_op_kwargs = self._resolve_op_kwargs(op_kwargs, is_first_microbatch)
 
         # Forward pass for each module group
         x = input
@@ -219,15 +238,16 @@ class Sequential(torch.nn.Module):
     def _resolve_op_kwargs(
         self,
         op_kwargs: Optional[dict[torch.nn.Module | int, dict[str, Any]]],
+        is_first_microbatch: Optional[bool] = None,
     ) -> list[Optional[list[dict[str, Any]]]]:
         """Map per-op kwargs onto each module group's basic-op kwargs list."""
         group_kwargs: list[Optional[list[dict[str, Any]]]] = [None] * len(self._module_groups)
-        if not op_kwargs:
+        if not op_kwargs and is_first_microbatch is None:
             return group_kwargs
 
         # Construct map from basic-op id to its kwarg dict
         resolved: dict[int, dict[str, Any]] = {}
-        for key, kwargs in op_kwargs.items():
+        for key, kwargs in (op_kwargs or {}).items():
             module = self[key] if isinstance(key, int) else key
             if not isinstance(module, BasicOperation):
                 raise ValueError(
@@ -244,8 +264,10 @@ class Sequential(torch.nn.Module):
             group_kwargs[group_idx] = [{} for _ in module_group._basic_ops]
             # pylint: disable-next=protected-access
             for idx, op in enumerate(module_group._basic_ops):
-                if id(op) in resolved:
-                    group_kwargs[group_idx][idx] = resolved.pop(id(op))
+                kwargs = resolved.pop(id(op), {})
+                if is_first_microbatch is not None and isinstance(op, (BasicLinear, GroupedLinear)):
+                    kwargs = {"is_first_microbatch": is_first_microbatch, **kwargs}
+                group_kwargs[group_idx][idx] = kwargs
 
         # Any keys left over target an op that is not in this Sequential
         if resolved:
