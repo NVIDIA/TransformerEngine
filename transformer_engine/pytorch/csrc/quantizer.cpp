@@ -2713,8 +2713,21 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
     }
   }
 
+  // Opt-in (NVTE_NVFP4_DEFERRED_SCALE): skip the separate amax pass. The fused RHT cast kernel
+  // computes the amaxes itself and writes BF16 block scales; after the amax reduction, a small
+  // kernel picks a power-of-two global scale and writes the E4M3 block scales.
+  // SM120/SM121 use a different RHT cast kernel that does not support it.
+  const int deferred_sm_arch = transformer_engine::cuda::sm_arch();
+  const bool use_deferred_scale =
+      transformer_engine::getenv<bool>("NVTE_NVFP4_DEFERRED_SCALE") && deferred_sm_arch != 120 &&
+      deferred_sm_arch != 121 && compute_amax && this->with_rht && this->with_post_rht_amax &&
+      eligible_for_rht_cast_fusion && !this->disable_second_level_scale && !row_scaled_nvfp4 &&
+      this->nvfp4_4over6_mode == kNVTENVFP44Over6Disabled &&
+      this->scale_dtype == DType::kFloat8E4M3 &&
+      !transformer_engine::getenv<bool>("NVTE_USE_FAST_MATH");
+
   // Compute amax.
-  if (!compute_amax || this->disable_second_level_scale || row_scaled_nvfp4) {
+  if (!compute_amax || this->disable_second_level_scale || row_scaled_nvfp4 || use_deferred_scale) {
     // Amax compute isn't needed
   } else if (this->with_rht) {
     if (input.dtype() != DType::kBFloat16) {
@@ -2749,7 +2762,9 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
         { nvte_compute_amax_with_config(input.data(), kernel_out.data(), quant_config, stream); });
     kernel_out.set_amax(rowwise_amax_ptr, DType::kFloat32, std::vector<size_t>{1});
   }
-  reduce_amaxes();
+  if (!use_deferred_scale) {
+    reduce_amaxes();
+  }
 
   // Fast math toggle: RHT transform can be accelerated
   // What math is accelerated? Only the high precision math, so numerical impact is minimal
@@ -2777,13 +2792,39 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
       NVTE_CHECK(this->rht_matrix.defined() && this->rht_matrix.numel() > 0,
                  "RHT matrix is not available.");
       auto rht_matrix_nvte = makeTransformerEngineTensor(this->rht_matrix);
-      // Fusion kernel that does the following:
-      // 1. Rowwise quantization
-      // 2. RHT followed by columnwise quantization & transpose
-      NVTE_SCOPED_GIL_RELEASE({
-        nvte_quantize_with_hadamard_transform(input.data(), kernel_out.data(),
-                                              rht_matrix_nvte.data(), quant_config, stream);
-      });
+      if (use_deferred_scale) {
+        // Provisional BF16 block scales, with the shapes of the E4M3 scales
+        auto make_scale_tmp = [](const NVTEShape& shape) {
+          return at::empty({static_cast<int64_t>(product(shape, 0, shape.ndim))},
+                           at::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA));
+        };
+        at::Tensor row_tmp, col_tmp;
+        if (rowwise_usage) {
+          row_tmp = make_scale_tmp(kernel_out.get_rowwise_scale_inv().shape);
+        }
+        if (columnwise_usage) {
+          col_tmp = make_scale_tmp(kernel_out.get_columnwise_scale_inv().shape);
+        }
+        void* row_tmp_ptr = rowwise_usage ? row_tmp.data_ptr() : nullptr;
+        void* col_tmp_ptr = columnwise_usage ? col_tmp.data_ptr() : nullptr;
+        NVTE_SCOPED_GIL_RELEASE({
+          nvte_quantize_with_hadamard_transform_deferred_scale(input.data(), kernel_out.data(),
+                                                               rht_matrix_nvte.data(), quant_config,
+                                                               row_tmp_ptr, col_tmp_ptr, stream);
+        });
+        reduce_amaxes();
+        NVTE_SCOPED_GIL_RELEASE({
+          nvte_nvfp4_finalize_deferred_scale(kernel_out.data(), row_tmp_ptr, col_tmp_ptr, stream);
+        });
+      } else {
+        // Fusion kernel that does the following:
+        // 1. Rowwise quantization
+        // 2. RHT followed by columnwise quantization & transpose
+        NVTE_SCOPED_GIL_RELEASE({
+          nvte_quantize_with_hadamard_transform(input.data(), kernel_out.data(),
+                                                rht_matrix_nvte.data(), quant_config, stream);
+        });
+      }
     } else {
       // Use separate RNG state for columnwise to ensure different random numbers than rowwise
       // This is only necessary because it's the unfused path where rowwise and columnwise

@@ -270,6 +270,8 @@ void call_every_c_api_function(void) {
   nvte_hadamard_transform_amax(NULL, NULL, 0, 0, NULL);
   nvte_hadamard_transform_cast_fusion_columnwise(NULL, NULL, NULL, NULL, NULL);
   nvte_quantize_with_hadamard_transform(NULL, NULL, NULL, NULL, NULL);
+  nvte_quantize_with_hadamard_transform_deferred_scale(NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+  nvte_nvfp4_finalize_deferred_scale(NULL, NULL, NULL, NULL);
   nvte_group_hadamard_transform_amax_host_split(NULL, NULL, NULL, 0, 0, 0, NULL);
   nvte_group_hadamard_transform_amax(NULL, NULL, NULL, 0, 0, 0, NULL);
   nvte_group_hadamard_transform_amax_graph_safe(NULL, NULL, 0, 0, NULL);
