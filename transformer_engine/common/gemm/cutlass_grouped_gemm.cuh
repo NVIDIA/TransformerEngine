@@ -21,6 +21,7 @@
 
 #include <cub/cub.cuh>
 #include <type_traits>
+#include <vector>
 
 #include "../common.h"
 #include "../util/logging.h"
@@ -204,21 +205,8 @@ int64_t inline getLddSize(int64_t num_gemms) {
 static constexpr size_t kCPUWorkSpaceSize = 4 * 1024 * 1024;
 
 static char* getHostWorkspace() {
-  static std::once_flag flag;
-  static std::shared_ptr<char> workspace;
-
-  std::call_once(flag, [&]() {
-    workspace =
-        std::shared_ptr<char>(reinterpret_cast<char*>(std::malloc(kCPUWorkSpaceSize)), [](char* p) {
-          if (p) std::free(p);
-        });
-
-    if (!workspace) {
-      throw std::bad_alloc();
-    }
-  });
-
-  return workspace.get();
+  thread_local std::vector<char> workspace(kCPUWorkSpaceSize);
+  return workspace.data();
 }
 
 template <bool trans_a, bool trans_b, typename Element>

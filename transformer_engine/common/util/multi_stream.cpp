@@ -23,30 +23,37 @@ cudaStream_t get_compute_stream(int idx) {
   const size_t num_streams = nvte_get_num_compute_streams();
   NVTE_CHECK(0 <= idx && idx < num_streams, "Invalid compute stream (requested idx ", idx,
              ", but there are ", num_streams, " streams)");
-  static std::vector<cudaStream_t> streams(num_streams);
-  static std::once_flag stream_init_flag;
-  auto init = [&]() {
+  const int num_devices = cuda::num_devices();
+  const int device_id = cuda::current_device();
+  NVTE_CHECK(0 <= device_id && device_id < num_devices, "Invalid CUDA device ID ", device_id);
+  static std::vector<std::vector<cudaStream_t>> streams(num_devices);
+  static std::vector<std::once_flag> init_flags(num_devices);
+  std::call_once(init_flags[device_id], [&]() {
+    streams[device_id].resize(num_streams);
     for (size_t i = 0; i < num_streams; i++) {
-      NVTE_CHECK_CUDA(cudaStreamCreateWithPriority(&streams[i], cudaStreamNonBlocking, -1));
+      NVTE_CHECK_CUDA(
+          cudaStreamCreateWithPriority(&streams[device_id][i], cudaStreamNonBlocking, -1));
     }
-  };
-  std::call_once(stream_init_flag, init);
-  return streams[idx];
+  });
+  return streams[device_id][idx];
 }
 
 cudaEvent_t get_compute_stream_event(int idx) {
   const size_t num_streams = nvte_get_num_compute_streams();
   NVTE_CHECK(0 <= idx && idx < num_streams, "Invalid compute stream (requested idx ", idx,
              ", but there are ", num_streams, " streams)");
-  static std::vector<cudaEvent_t> events(num_streams);
-  static std::once_flag event_init_flag;
-  auto init = [&]() {
+  const int num_devices = cuda::num_devices();
+  const int device_id = cuda::current_device();
+  NVTE_CHECK(0 <= device_id && device_id < num_devices, "Invalid CUDA device ID ", device_id);
+  static std::vector<std::vector<cudaEvent_t>> events(num_devices);
+  static std::vector<std::once_flag> init_flags(num_devices);
+  std::call_once(init_flags[device_id], [&]() {
+    events[device_id].resize(num_streams);
     for (size_t i = 0; i < num_streams; i++) {
-      NVTE_CHECK_CUDA(cudaEventCreate(&events[i]));
+      NVTE_CHECK_CUDA(cudaEventCreate(&events[device_id][i]));
     }
-  };
-  std::call_once(event_init_flag, init);
-  return events[idx];
+  });
+  return events[device_id][idx];
 }
 
 int get_num_compute_streams() {
