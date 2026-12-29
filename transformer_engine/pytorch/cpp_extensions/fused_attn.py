@@ -124,6 +124,47 @@ def _descale(tensor, columnwise=False):
     return tensor._scale_inv
 
 
+_SOFTMAX_FP8_SCALES_CACHE: dict = {}
+
+
+def _softmax_fp8_scales(q, s_quantizer, dropout, device):
+    """Return theoretical FP8 scale and descale scalars for softmax probabilities."""
+    fp8_dtype = getattr(s_quantizer, "dtype", None)
+    if fp8_dtype is None:
+        fp8_dtype = getattr(q, "_fp8_dtype", DType.kFloat8E4M3)
+    fp8_max = 448.0 if fp8_dtype == DType.kFloat8E4M3 else 57344.0
+    scale_val = fp8_max * (1.0 - dropout) if 0.0 < dropout < 1.0 else fp8_max
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    if torch.compiler.is_compiling():
+        return (
+            torch.full((1,), scale_val, dtype=torch.float32, device=device),
+            torch.full((1,), 1.0 / scale_val, dtype=torch.float32, device=device),
+        )
+    cache_key = (device, scale_val)
+    entry = _SOFTMAX_FP8_SCALES_CACHE.get(cache_key)
+    if entry is not None and entry[2] is None:
+        return entry[0], entry[1]
+    with torch.cuda.device(device):
+        is_capturing = torch.cuda.is_current_stream_capturing()
+        if entry is not None and not is_capturing:
+            scale, descale, ready_event = entry
+            if ready_event is None or ready_event.query():
+                entry[2] = None
+            else:
+                torch.cuda.current_stream(device).wait_event(ready_event)
+            return scale, descale
+        with torch.inference_mode(False):
+            scale = torch.full((1,), scale_val, dtype=torch.float32, device=device)
+            descale = torch.full((1,), 1.0 / scale_val, dtype=torch.float32, device=device)
+        if not is_capturing:
+            ready_event = torch.cuda.Event()
+            ready_event.record(torch.cuda.current_stream(device))
+            _SOFTMAX_FP8_SCALES_CACHE[cache_key] = [scale, descale, ready_event]
+        return scale, descale
+
+
 class _AttentionGraph:
     """Runtime tensors and data-free descriptors for one attention invocation."""
 
@@ -669,8 +710,7 @@ def _query_graph(config, backward):
     elif attn.fp8 and not attn.mxfp8:
         for n in ("descale_s", "scale_s", "scale_o"):
             spec(n)
-        for n in ("amax_s", "amax_o"):
-            spec(n, output=True)
+        spec("amax_o", output=True)
     return attn
 
 
@@ -933,10 +973,11 @@ def fused_attn_fwd(
         if p["softmax_type"] != "vanilla":
             aux_ctx_tensors.append(p["softmax_offset"])
         if attn.fp8 and not attn.mxfp8:
-            sq = p["s_quantizer"]
-            attn.scalar("scale_s", sq.scale)
-            attn.scalar("descale_s", sq.scale.reciprocal())
-            attn.scalar("amax_s", sq.amax, output=True)
+            scale_s, descale_s = _softmax_fp8_scales(
+                p["q"], p["s_quantizer"], p["dropout"], attn.device
+            )
+            attn.scalar("scale_s", scale_s)
+            attn.scalar("descale_s", descale_s)
             if isinstance(p["o_quantizer"], Float8Quantizer):
                 scale_o, amax_o = p["o_quantizer"].scale, p["o_quantizer"].amax
             else:
@@ -1143,10 +1184,15 @@ def fused_attn_bwd(
                         else torch.ones(1, dtype=torch.float32, device=attn.device)
                     ),
                 )
-                for short, quantizer in (("s", p["s_quantizer"]), ("dp", p["dp_quantizer"])):
-                    attn.scalar("scale_" + short, quantizer.scale)
-                    attn.scalar("descale_" + short, quantizer.scale.reciprocal())
-                attn.scalar("amax_dp", p["dp_quantizer"].amax, output=True)
+                scale_s, descale_s = _softmax_fp8_scales(
+                    p["q"], p["s_quantizer"], p["dropout"], attn.device
+                )
+                attn.scalar("scale_s", scale_s)
+                attn.scalar("descale_s", descale_s)
+                dp_quantizer = p["dp_quantizer"]
+                attn.scalar("scale_dp", dp_quantizer.scale)
+                attn.scalar("descale_dp", dp_quantizer.scale.reciprocal())
+                attn.scalar("amax_dp", dp_quantizer.amax, output=True)
                 amax_grads = []
                 for name in ("dq", "dk", "dv"):
                     quantizer = p["dqkv_quantizer"]
@@ -1161,5 +1207,9 @@ def fused_attn_bwd(
                     amax_grads.append(amax)
         attn.execute()
         if attn.fp8 and not attn.mxfp8 and isinstance(p["dqkv_quantizer"], Float8Quantizer):
-            p["dqkv_quantizer"].amax.copy_(torch.stack(amax_grads).amax().reshape(1))
+            torch.maximum(
+                p["dqkv_quantizer"].amax,
+                torch.stack(amax_grads).amax().reshape(1),
+                out=p["dqkv_quantizer"].amax,
+            )
         return dq, dk, dv, dbias, dsoftmax

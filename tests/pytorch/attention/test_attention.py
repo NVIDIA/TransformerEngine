@@ -22,8 +22,10 @@ import torch
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager, get_fp8_te_dtype
 from transformer_engine.common import recipe
 from transformer_engine.pytorch import (
+    Linear,
     TransformerLayer,
     autocast,
+    checkpoint,
     quantized_model_init,
     DotProductAttention,
     MultiheadAttention,
@@ -5254,3 +5256,455 @@ class Custom_MHA_FP8(TransformerEngineBaseModule):
                 self.quantizers,
             )
         return out
+
+
+def _rel_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    actual_f = actual.detach().float()
+    expected_f = expected.detach().float()
+    return float((actual_f - expected_f).norm() / expected_f.norm())
+
+
+def _fp8_dpa_fused_backend_supported(
+    config: ModelConfig, fp8_recipe: recipe.Recipe, monkeypatch
+) -> bool:
+    """Check whether FusedAttention supports ``fp8_recipe`` on the current GPU and cuDNN."""
+    ds_recipe = recipe.DelayedScaling(fp8_format=fp8_recipe.fp8_format, fp8_dpa=True)
+    local_recipes = [fp8_recipe, ds_recipe] if fp8_recipe.float8_current_scaling() else [fp8_recipe]
+    fp8_meta = {"recipe": ds_recipe, "local_recipes": local_recipes}
+    with monkeypatch.context() as mp_ctx:
+        available_backends, *_ = get_available_attention_backends(
+            config,
+            qkv_dtype=torch.float8_e4m3fn,
+            nominal_dtype=torch.bfloat16,
+            qkv_layout="bshd_bshd_bshd",
+            is_training=True,
+            deterministic=_deterministic,
+            fp8=True,
+            fp8_meta=fp8_meta,
+        )
+        for var in ("NVTE_FLASH_ATTN", "NVTE_FUSED_ATTN", "NVTE_UNFUSED_ATTN"):
+            mp_ctx.delenv(var, raising=False)
+    _attention_backends["backend_selection_requires_update"] = True
+    return bool(available_backends[1])
+
+
+@pytest.mark.skipif(not fp8_attn_available, reason=reason_for_no_fp8_attn)
+@pytest.mark.parametrize(
+    "recipe_cls,fp8_format,max_dq_dk_err",
+    [
+        (recipe.Float8CurrentScaling, recipe.Format.E4M3, 0.12),
+        (recipe.DelayedScaling, recipe.Format.E4M3, 0.12),
+        (recipe.DelayedScaling, recipe.Format.HYBRID, 0.14),
+    ],
+)
+def test_fp8_dpa_long_noncausal_accuracy(recipe_cls, fp8_format, max_dq_dk_err, monkeypatch):
+    """Regression test for FP8 DPA forward scale_s saturation and backward dP_quantizer updates."""
+    batch_size, seq_len, num_heads, head_dim = 1, 8190, 24, 128
+    fp8_recipe = recipe_cls(fp8_format=fp8_format, fp8_dpa=True)
+    config = ModelConfig(batch_size, seq_len, num_heads, head_dim, attn_mask_type="no_mask")
+    if not _fp8_dpa_fused_backend_supported(config, fp8_recipe, monkeypatch):
+        pytest.skip(
+            "FusedAttention FP8 backend is unavailable for"
+            f" {recipe_cls.__name__}({fp8_format.name})"
+        )
+
+    for var in ("NVTE_FLASH_ATTN", "NVTE_FUSED_ATTN", "NVTE_UNFUSED_ATTN"):
+        monkeypatch.delenv(var, raising=False)
+    _attention_backends["backend_selection_requires_update"] = True
+
+    torch.manual_seed(0)
+    q = torch.randn(
+        batch_size, seq_len, num_heads, head_dim, device="cuda", dtype=torch.bfloat16
+    ).requires_grad_(True)
+    k = torch.randn(
+        batch_size, seq_len, num_heads, head_dim, device="cuda", dtype=torch.bfloat16
+    ).requires_grad_(True)
+    v = torch.randn(
+        batch_size, seq_len, num_heads, head_dim, device="cuda", dtype=torch.bfloat16
+    ).requires_grad_(True)
+    do = torch.randn(batch_size, seq_len, num_heads, head_dim, device="cuda", dtype=torch.bfloat16)
+
+    qf = q.detach().float().transpose(1, 2).requires_grad_(True)
+    kf = k.detach().float().transpose(1, 2).requires_grad_(True)
+    vf = v.detach().float().transpose(1, 2).requires_grad_(True)
+    out_ref = torch.nn.functional.scaled_dot_product_attention(
+        qf, kf, vf, is_causal=False
+    ).transpose(1, 2)
+    out_ref.backward(do.float())
+
+    dpa = DotProductAttention(
+        num_attention_heads=num_heads,
+        kv_channels=head_dim,
+        attention_dropout=0.0,
+        qkv_format="bshd",
+        attn_mask_type="no_mask",
+    ).cuda()
+
+    # Run two steps so delayed-scaling buffers exercise post-step amax/scale updates.
+    for step_idx in range(2):
+        q.grad = k.grad = v.grad = None
+        with autocast(enabled=True, recipe=fp8_recipe):
+            out = dpa(q, k, v).reshape(batch_size, seq_len, num_heads, head_dim)
+        if step_idx == 0:
+            assert _rel_l2(out, out_ref) < 0.10
+        out.backward(do)
+
+    assert _rel_l2(out, out_ref) < 0.10
+    assert _rel_l2(q.grad, qf.grad.transpose(1, 2)) < max_dq_dk_err
+    assert _rel_l2(k.grad, kf.grad.transpose(1, 2)) < max_dq_dk_err
+    assert _rel_l2(v.grad, vf.grad.transpose(1, 2)) < 0.12
+
+
+@pytest.mark.skipif(not fp8_attn_available, reason=reason_for_no_fp8_attn)
+@pytest.mark.parametrize("grad_ctx_kind", ("no_grad", "inference_mode"))
+@pytest.mark.parametrize("emulate_fp8", (False, True))
+@pytest.mark.parametrize("recipe_kind", ("delayed", "current"))
+def test_fp8_dpa_no_grad_preserves_bwd_scale_update(
+    grad_ctx_kind, emulate_fp8, recipe_kind, monkeypatch
+):
+    """Verify no_grad / inference_mode FP8 DPA preserves backward scale updates and step-2 grads."""
+    batch_size, seq_len, num_heads, head_dim = 1, 256, 4, 64
+    if recipe_kind == "current":
+        if emulate_fp8:
+            pytest.skip("Unfused FP8 emulation uses dynamic current scaling without delayed state")
+        fp8_recipe = recipe.Float8CurrentScaling(fp8_format=recipe.Format.E4M3, fp8_dpa=True)
+    else:
+        fp8_recipe = recipe.DelayedScaling(
+            fp8_format=recipe.Format.HYBRID,
+            amax_history_len=1,
+            amax_compute_algo="most_recent",
+            fp8_dpa=True,
+        )
+    if not emulate_fp8:
+        config = ModelConfig(batch_size, seq_len, num_heads, head_dim, attn_mask_type="no_mask")
+        if not _fp8_dpa_fused_backend_supported(config, fp8_recipe, monkeypatch):
+            pytest.skip(f"FusedAttention FP8 backend is unavailable for recipe={recipe_kind}")
+
+    monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
+    monkeypatch.setenv("NVTE_FUSED_ATTN", "0" if emulate_fp8 else "1")
+    monkeypatch.setenv("NVTE_UNFUSED_ATTN", "1" if emulate_fp8 else "0")
+    monkeypatch.setenv("NVTE_UnfusedDPA_Emulate_FP8", "1" if emulate_fp8 else "0")
+    _attention_backends["backend_selection_requires_update"] = True
+
+    try:
+        torch.manual_seed(0)
+        q = torch.randn(
+            batch_size, seq_len, num_heads, head_dim, device="cuda", dtype=torch.bfloat16
+        ).requires_grad_(True)
+        k = torch.randn(
+            batch_size, seq_len, num_heads, head_dim, device="cuda", dtype=torch.bfloat16
+        ).requires_grad_(True)
+        v = torch.randn(
+            batch_size, seq_len, num_heads, head_dim, device="cuda", dtype=torch.bfloat16
+        ).requires_grad_(True)
+        # Small upstream gradient forces dP_quantizer.scale >> 1.0 to avoid backward underflow.
+        do = 1e-3 * torch.randn(
+            batch_size, seq_len, num_heads * head_dim, device="cuda", dtype=torch.bfloat16
+        )
+
+        qf = q.detach().float().transpose(1, 2).requires_grad_(True)
+        kf = k.detach().float().transpose(1, 2).requires_grad_(True)
+        vf = v.detach().float().transpose(1, 2).requires_grad_(True)
+        out_ref = torch.nn.functional.scaled_dot_product_attention(
+            qf, kf, vf, is_causal=False
+        ).transpose(1, 2)
+        out_ref.backward(do.reshape(batch_size, seq_len, num_heads, head_dim).float())
+
+        dpa_no_grad = DotProductAttention(
+            num_attention_heads=num_heads,
+            kv_channels=head_dim,
+            attention_dropout=0.0,
+            qkv_format="bshd",
+            attn_mask_type="no_mask",
+        ).cuda()
+        dpa_grad = DotProductAttention(
+            num_attention_heads=num_heads,
+            kv_channels=head_dim,
+            attention_dropout=0.0,
+            qkv_format="bshd",
+            attn_mask_type="no_mask",
+        ).cuda()
+
+        for _ in range(2):
+            q.grad = k.grad = v.grad = None
+            with autocast(enabled=True, recipe=fp8_recipe):
+                if grad_ctx_kind == "no_grad":
+                    with torch.no_grad():
+                        _ = dpa_no_grad(q, k, v)
+                else:
+                    with torch.inference_mode():
+                        _ = dpa_no_grad(q.detach().clone(), k.detach().clone(), v.detach().clone())
+                assert FP8GlobalStateManager.quantization_state.is_first_fp8_module
+                out = dpa_grad(q, k, v)
+                assert not FP8GlobalStateManager.quantization_state.is_first_fp8_module
+            out.backward(do)
+            dp_scale = float(dpa_grad.quantizers["scaling_bwd"][META_DP].scale.item())
+            assert dp_scale > 100.0, dp_scale
+
+        assert _rel_l2(q.grad, qf.grad.transpose(1, 2)) < 0.15
+        assert _rel_l2(k.grad, kf.grad.transpose(1, 2)) < 0.15
+    finally:
+        _attention_backends["backend_selection_requires_update"] = True
+
+
+@pytest.mark.skipif(not fp8_attn_available, reason=reason_for_no_fp8_attn)
+@pytest.mark.parametrize("recipe_cls", (recipe.DelayedScaling, recipe.Float8CurrentScaling))
+@pytest.mark.parametrize("checkpoint_core_attention", (False, True))
+def test_fp8_transformer_layer_dpa_scale_update(recipe_cls, checkpoint_core_attention, monkeypatch):
+    """Verify in-repo TransformerLayer updates FP8 DPA backward scales across eval and train."""
+    batch_size, seq_len, num_heads, head_dim = 1, 512, 4, 64
+    hidden_size = num_heads * head_dim
+    fp8_recipe = recipe_cls(fp8_format=recipe.Format.E4M3, fp8_dpa=True)
+    config = ModelConfig(batch_size, seq_len, num_heads, head_dim, attn_mask_type="no_mask")
+    if not _fp8_dpa_fused_backend_supported(config, fp8_recipe, monkeypatch):
+        pytest.skip(f"FusedAttention FP8 backend is unavailable for {recipe_cls.__name__}")
+
+    for var in ("NVTE_FLASH_ATTN", "NVTE_FUSED_ATTN", "NVTE_UNFUSED_ATTN"):
+        monkeypatch.delenv(var, raising=False)
+    _attention_backends["backend_selection_requires_update"] = True
+
+    torch.manual_seed(0)
+    rng_tracker = CudaRNGStatesTracker()
+    rng_tracker.add("model-parallel-rng", 1234)
+    layer = TransformerLayer(
+        hidden_size=hidden_size,
+        ffn_hidden_size=2 * hidden_size,
+        num_attention_heads=num_heads,
+        self_attn_mask_type="no_mask",
+        attn_input_format="bshd",
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        params_dtype=torch.bfloat16,
+        get_rng_state_tracker=lambda: rng_tracker,
+    ).cuda()
+    x = torch.randn(
+        batch_size, seq_len, hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    dy = 1e-2 * torch.randn_like(x)
+
+    for _ in range(2):
+        layer.zero_grad(set_to_none=True)
+        x.grad = None
+        with autocast(enabled=True, recipe=fp8_recipe):
+            with torch.no_grad():
+                _ = layer(x, checkpoint_core_attention=False)
+            out = layer(x, checkpoint_core_attention=checkpoint_core_attention)
+        out.backward(dy)
+
+    dp_scale = float(
+        layer.self_attention.core_attention.quantizers["scaling_bwd"][META_DP].scale.item()
+    )
+    assert dp_scale != 1.0, dp_scale
+    assert torch.isfinite(out).all()
+    assert x.grad is not None and torch.isfinite(x.grad).all() and x.grad.abs().max() > 0
+
+
+@pytest.mark.skipif(not fp8_attn_available, reason=reason_for_no_fp8_attn)
+def test_fp8_dpa_softmax_scales_multistream_and_cudagraph(monkeypatch):
+    """Verify _softmax_fp8_scales synchronizes across CUDA streams and supports CUDA graphs."""
+    from transformer_engine.pytorch.cpp_extensions.fused_attn import (
+        _SOFTMAX_FP8_SCALES_CACHE,
+        _softmax_fp8_scales,
+    )
+
+    batch_size, seq_len, num_heads, head_dim = 1, 256, 4, 64
+    fp8_recipe = recipe.DelayedScaling(
+        fp8_format=recipe.Format.E4M3,
+        amax_history_len=1,
+        amax_compute_algo="most_recent",
+        fp8_dpa=True,
+    )
+    config = ModelConfig(batch_size, seq_len, num_heads, head_dim, attn_mask_type="no_mask")
+    if not _fp8_dpa_fused_backend_supported(config, fp8_recipe, monkeypatch):
+        pytest.skip("FusedAttention FP8 backend is unavailable for DelayedScaling(E4M3)")
+
+    for var in ("NVTE_FLASH_ATTN", "NVTE_FUSED_ATTN", "NVTE_UNFUSED_ATTN"):
+        monkeypatch.delenv(var, raising=False)
+    _attention_backends["backend_selection_requires_update"] = True
+
+    torch.manual_seed(0)
+    dpa = DotProductAttention(
+        num_attention_heads=num_heads,
+        kv_channels=head_dim,
+        attention_dropout=0.0,
+        qkv_format="bshd",
+        attn_mask_type="no_mask",
+    ).cuda()
+    q_warm = torch.randn(
+        batch_size, seq_len, num_heads, head_dim, device="cuda", dtype=torch.bfloat16
+    ).requires_grad_(True)
+    k_warm = torch.randn_like(q_warm, requires_grad=True)
+    v_warm = torch.randn_like(q_warm, requires_grad=True)
+    do_warm = torch.randn(
+        batch_size, seq_len, num_heads * head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    # Compile cuDNN execution plans before testing concurrent stream ordering.
+    with autocast(enabled=True, recipe=fp8_recipe):
+        out_warm = dpa(q_warm, k_warm, v_warm)
+    out_warm.backward(do_warm)
+    torch.cuda.synchronize()
+
+    qf = q_warm.detach().float().transpose(1, 2)
+    kf = k_warm.detach().float().transpose(1, 2)
+    vf = v_warm.detach().float().transpose(1, 2)
+    out_ref = torch.nn.functional.scaled_dot_product_attention(
+        qf, kf, vf, is_causal=False
+    ).transpose(1, 2)
+    s_quantizer = dpa.quantizers["scaling_fwd"][META_S]
+
+    stream_a = torch.cuda.Stream()
+    stream_b = torch.cuda.Stream()
+    stream_c = torch.cuda.Stream()
+    delay_lhs = torch.ones((4096, 4096), dtype=torch.float32, device="cuda")
+    delay_rhs = torch.ones_like(delay_lhs)
+    delay_out = torch.empty_like(delay_lhs)
+    stream_a.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream_a):
+        torch.mm(delay_lhs, delay_rhs, out=delay_out)
+    with torch.cuda.stream(stream_c):
+        _ = torch.ones((1,), dtype=torch.float32, device="cuda")
+
+    q_b = q_warm.detach().clone().requires_grad_(True)
+    k_b = k_warm.detach().clone().requires_grad_(True)
+    v_b = v_warm.detach().clone().requires_grad_(True)
+    do_b = do_warm.detach().clone()
+    # Order stream_b and stream_c after input preparation on current_stream, independent of stream_a.
+    stream_b.wait_stream(torch.cuda.current_stream())
+    stream_c.wait_stream(torch.cuda.current_stream())
+    torch.cuda.synchronize()
+
+    try:
+        _SOFTMAX_FP8_SCALES_CACHE.clear()
+        # Seed stream_a's caching-allocator free list with NaN blocks so an unsynchronized
+        # reader on stream_b observes NaN if it reads before stream_a's torch.full completes.
+        with torch.cuda.stream(stream_a):
+            poison = [
+                torch.full((1,), float("nan"), dtype=torch.float32, device="cuda") for _ in range(8)
+            ]
+        stream_a.synchronize()
+        del poison
+
+        with torch.cuda.stream(stream_a):
+            for _ in range(48):
+                torch.mm(delay_lhs, delay_rhs, out=delay_out)
+            _ = _softmax_fp8_scales(q_warm, s_quantizer, 0.0, q_warm.device)
+
+        with torch.cuda.stream(stream_b):
+            scale_b, descale_b = _softmax_fp8_scales(q_b, s_quantizer, 0.0, q_b.device)
+            read_scale_b = scale_b.clone()
+            read_descale_b = descale_b.clone()
+            with autocast(enabled=True, recipe=fp8_recipe):
+                out_b = dpa(q_b, k_b, v_b)
+            out_b.backward(do_b)
+            out_b = out_b.reshape(batch_size, seq_len, num_heads, head_dim)
+
+        stream_a.synchronize()
+        stream_b.synchronize()
+
+        assert float(read_scale_b.item()) == pytest.approx(448.0)
+        assert float(read_descale_b.item()) == pytest.approx(1.0 / 448.0)
+        assert torch.isfinite(out_b).all() and _rel_l2(out_b, out_ref) < 0.10
+        assert q_b.grad is not None and torch.isfinite(q_b.grad).all()
+
+        # Exercise CUDA graph capture while stream_a's fill event is pending, retrying with a
+        # longer GPU delay if the fill retired before capture began (or skipping only the
+        # pending-specific allocation check when launches are synchronous).
+        graph_inflight = torch.cuda.CUDAGraph()
+        event_pending = False
+        scale_cached = scale_b
+        for delay_iters in (48, 192, 512):
+            _SOFTMAX_FP8_SCALES_CACHE.clear()
+            with torch.cuda.stream(stream_a):
+                for _ in range(delay_iters):
+                    torch.mm(delay_lhs, delay_rhs, out=delay_out)
+                scale_cached, _ = _softmax_fp8_scales(q_warm, s_quantizer, 0.0, q_warm.device)
+            cache_entry = _SOFTMAX_FP8_SCALES_CACHE[(q_warm.device, 448.0)]
+            event_pending = (
+                len(cache_entry) >= 3 and cache_entry[2] is not None and not cache_entry[2].query()
+            )
+            if event_pending:
+                break
+            stream_a.synchronize()
+
+        with torch.cuda.stream(stream_c):
+            graph_inflight.capture_begin()
+            scale_c, descale_c = _softmax_fp8_scales(q_warm, s_quantizer, 0.0, q_warm.device)
+            prod_inflight = scale_c * descale_c
+            graph_inflight.capture_end()
+            graph_inflight.replay()
+        stream_a.synchronize()
+        stream_c.synchronize()
+        if event_pending:
+            assert scale_c is not scale_cached
+        assert float(prod_inflight.item()) == pytest.approx(1.0)
+
+        # Warm CUDA graph capture after ready_event has completed must reuse cached scales.
+        with torch.cuda.stream(stream_c):
+            _ = _softmax_fp8_scales(q_warm, s_quantizer, 0.0, q_warm.device)
+        graph_warm = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph_warm, stream=stream_c):
+            scale_w, descale_w = _softmax_fp8_scales(q_warm, s_quantizer, 0.0, q_warm.device)
+            prod_warm = scale_w * descale_w
+        with torch.cuda.stream(stream_c):
+            graph_warm.replay()
+        stream_c.synchronize()
+        assert scale_w is scale_cached
+        assert float(prod_warm.item()) == pytest.approx(1.0)
+    finally:
+        _SOFTMAX_FP8_SCALES_CACHE.clear()
+
+
+@pytest.mark.skipif(not fp8_attn_available, reason=reason_for_no_fp8_attn)
+def test_fp8_dpa_reentrant_checkpoint_first_module_scale_update(monkeypatch):
+    """Verify reentrant checkpoint around first-module DPA updates both DPA and Linear scales."""
+    batch_size, seq_len, num_heads, head_dim = 1, 256, 4, 64
+    hidden_size = num_heads * head_dim
+    fp8_recipe = recipe.DelayedScaling(
+        fp8_format=recipe.Format.HYBRID,
+        amax_history_len=1,
+        amax_compute_algo="most_recent",
+        fp8_dpa=True,
+    )
+    config = ModelConfig(batch_size, seq_len, num_heads, head_dim, attn_mask_type="no_mask")
+    if not _fp8_dpa_fused_backend_supported(config, fp8_recipe, monkeypatch):
+        pytest.skip("FusedAttention FP8 backend is unavailable for DelayedScaling(HYBRID)")
+
+    for var in ("NVTE_FLASH_ATTN", "NVTE_FUSED_ATTN", "NVTE_UNFUSED_ATTN"):
+        monkeypatch.delenv(var, raising=False)
+    _attention_backends["backend_selection_requires_update"] = True
+
+    torch.manual_seed(0)
+    rng_tracker = CudaRNGStatesTracker()
+    rng_tracker.add("model-parallel-rng", 4321)
+    dpa = DotProductAttention(
+        num_attention_heads=num_heads,
+        kv_channels=head_dim,
+        attention_dropout=0.0,
+        qkv_format="bshd",
+        attn_mask_type="no_mask",
+    ).cuda()
+    proj = Linear(hidden_size, hidden_size, params_dtype=torch.bfloat16).cuda()
+    q = torch.randn(
+        batch_size, seq_len, num_heads, head_dim, device="cuda", dtype=torch.bfloat16
+    ).requires_grad_(True)
+    k = torch.randn_like(q, requires_grad=True)
+    v = torch.randn_like(q, requires_grad=True)
+    dy = 1e-3 * torch.randn(batch_size, seq_len, hidden_size, device="cuda", dtype=torch.bfloat16)
+
+    with autocast(enabled=True, recipe=fp8_recipe):
+        attn_out = checkpoint(
+            dpa,
+            q,
+            k,
+            v,
+            use_reentrant=True,
+            get_rng_state_tracker=lambda: rng_tracker,
+        )
+        assert not FP8GlobalStateManager.quantization_state.is_first_fp8_module
+        out = proj(attn_out)
+    out.backward(dy)
+
+    dp_scale = float(dpa.quantizers["scaling_bwd"][META_DP].scale.item())
+    proj_bwd_scales = proj.fp8_meta["scaling_bwd"].scale
+    assert dp_scale > 100.0, dp_scale
+    assert torch.any(proj_bwd_scales > 100.0), proj_bwd_scales
