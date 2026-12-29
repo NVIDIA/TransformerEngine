@@ -417,3 +417,72 @@ def _fa4_normalized_kwargs(kwargs):
 def test_fa4_window_sentinel_normalization(sent, expected):
     """Convert only TE's -1 sentinel for both FA4 window argument forms."""
     assert _fa4_normalized_kwargs(sent) == expected
+
+
+@pytest.mark.parametrize("qkv_format", ("sbhd", "bshd", "thd"))
+@pytest.mark.parametrize("num_gqa_groups", (1, 4))
+def test_get_qkv_layout_noncontiguous_gqa_split(qkv_format, num_gqa_groups):
+    """Non-contiguous GQA/MQA views from qkv.split must be normalized to contiguous tensors."""
+    seqlen, batch, num_heads, head_dim = 64, 2, 16, 64
+    total_heads = num_heads + 2 * num_gqa_groups
+    if qkv_format == "sbhd":
+        qkv = torch.randn(seqlen, batch, total_heads, head_dim, dtype=torch.float16)
+    elif qkv_format == "bshd":
+        qkv = torch.randn(batch, seqlen, total_heads, head_dim, dtype=torch.float16)
+    else:
+        qkv = torch.randn(seqlen * batch, total_heads, head_dim, dtype=torch.float16)
+
+    q, k, v = qkv.split([num_heads, num_gqa_groups, num_gqa_groups], dim=-2)
+    assert not q.is_contiguous()
+    assert not k.is_contiguous()
+    assert not v.is_contiguous()
+    assert q.untyped_storage().data_ptr() == k.untyped_storage().data_ptr()
+    assert k.untyped_storage().data_ptr() == v.untyped_storage().data_ptr()
+
+    layout, q_out, k_out, v_out, q_fmt, kv_fmt = dpa_utils.get_qkv_layout(
+        q, k, v, qkv_format=qkv_format
+    )
+    assert layout == f"{qkv_format}_{qkv_format}_{qkv_format}"
+    assert q_fmt == qkv_format
+    assert kv_fmt == qkv_format
+    assert q_out.is_contiguous()
+    assert k_out.is_contiguous()
+    assert v_out.is_contiguous()
+    assert torch.equal(q_out, q)
+    assert torch.equal(k_out, k)
+    assert torch.equal(v_out, v)
+
+
+@pytest.mark.parametrize("qkv_format", ("sbhd", "bshd", "thd"))
+@pytest.mark.parametrize("qkv_weight_interleaved", (True, False))
+@pytest.mark.parametrize("num_gqa_groups", (1, 4))
+def test_get_qkv_layout_mha_fused_qkv_split(qkv_format, qkv_weight_interleaved, num_gqa_groups):
+    """Views produced by MultiheadAttention's fused QKV GQA split must normalize cleanly."""
+    seqlen, batch, num_heads, head_dim = 64, 2, 16, 64
+    num_q_per_kv = num_heads // num_gqa_groups
+    prefix = (seqlen, batch) if qkv_format == "sbhd" else (batch, seqlen)
+    if qkv_format == "thd":
+        prefix = (seqlen * batch,)
+
+    if qkv_weight_interleaved:
+        mixed = torch.randn(*prefix, num_gqa_groups, num_q_per_kv + 2, head_dim)
+        q, k, v = mixed.split((num_q_per_kv, 1, 1), dim=-2)
+    else:
+        mixed = torch.randn(*prefix, num_q_per_kv + 2, num_gqa_groups, head_dim)
+        q, k, v = mixed.split((num_q_per_kv, 1, 1), dim=-3)
+
+    q, k, v = (x.reshape(*prefix, -1, head_dim) for x in (q, k, v))
+    assert not k.is_contiguous() and not v.is_contiguous()
+
+    layout, q_out, k_out, v_out, q_fmt, kv_fmt = dpa_utils.get_qkv_layout(
+        q, k, v, qkv_format=qkv_format
+    )
+    assert layout == f"{qkv_format}_{qkv_format}_{qkv_format}"
+    assert q_fmt == qkv_format
+    assert kv_fmt == qkv_format
+    assert q_out.is_contiguous()
+    assert k_out.is_contiguous()
+    assert v_out.is_contiguous()
+    assert torch.equal(q_out, q)
+    assert torch.equal(k_out, k)
+    assert torch.equal(v_out, v)
