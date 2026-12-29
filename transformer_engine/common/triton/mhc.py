@@ -47,10 +47,13 @@ def projection_prune_fwd(configs, named_args, **kwargs):
         # Deterministic path: a single K block covers the whole reduction, so each program
         # stores its result instead of atomic-adding across split-K blocks.
         K = named_args.get("K", kwargs.get("K", None))
-        block_m_and_warps = [(16, 2), (16, 8), (64, 8)]
+        # BLOCK_SIZE_M=64 with 4 warps comes first, so that NVTE_DISABLE_TRITON_AUTOTUNING=1 takes
+        # it for large M; the 16-row configs are for small M. STEP_SIZE_K=64 (a 64-column TMA
+        # box per stage) with deeper pipelines keeps more loads in flight than 256 with 2-4 stages.
+        block_m_and_warps = [(64, 4), (16, 2), (16, 8), (64, 8)]
         block_k = align_to(K, 32)
-        step_k = [256]
-        stages = [2, 3, 4]
+        step_k = [64]
+        stages = [4, 3, 2]
 
         pruned_configs = []
         for (bm, w), sk, s in itertools.product(block_m_and_warps, step_k, stages):
@@ -195,28 +198,62 @@ def _mhc_projection_fwd_fused(
         tl.store(ms_ptrs, ms, mask=masks_ms)
 
 
-def projection_config_bwd_dx():
-    block_m = [32, 128]
-    block_k = [128]
-    warps = [2]
-    stages = [2, 3, 4]
+# (BLOCK_SIZE_M, BLOCK_SIZE_K, PROGRAMS_PER_SM, num_warps, num_stages) of
+# `_mhc_projection_bwd_fused_dx`. Each program owns one BLOCK_SIZE_K slab of K and loops over M
+# tiles; PROGRAMS_PER_SM only sets the grid (see `projection_bwd_dx_grid`). With TMA, large tiles
+# and one wave of resident programs (a PROGRAMS_PER_SM above the occupancy would add a second,
+# mostly empty wave) stream x fastest. The pointer path (no TMA, or the fp32 read-modify-write of
+# FUSE_GRAD_X_ACC) needs small tiles and many programs per SM to keep enough loads in flight.
+BWD_DX_TMA_CONFIGS = [(64, 256, 2, 4, 2), (64, 128, 3, 4, 2)]
+BWD_DX_POINTER_CONFIGS = [(32, 128, 16, 2, 2), (32, 128, 16, 2, 3)]
 
-    configs = []
-    for m, bk, w, s in itertools.product(block_m, block_k, warps, stages):
-        configs.append(
-            triton.Config({"BLOCK_SIZE_M": m, "BLOCK_SIZE_K": bk}, num_warps=w, num_stages=s)
+
+def _bwd_dx_configs(params):
+    return [
+        triton.Config(
+            {"BLOCK_SIZE_M": m, "BLOCK_SIZE_K": bk, "PROGRAMS_PER_SM": pps},
+            num_warps=w,
+            num_stages=s,
         )
+        for m, bk, pps, w, s in params
+    ]
+
+
+def projection_config_bwd_dx():
+    return _bwd_dx_configs(BWD_DX_TMA_CONFIGS + BWD_DX_POINTER_CONFIGS)
+
+
+def projection_prune_bwd_dx(configs, named_args, **kwargs):
+    del configs
+    USE_TMA = named_args.get("USE_TMA", kwargs.get("USE_TMA", None))
+    pruned_configs = _bwd_dx_configs(BWD_DX_TMA_CONFIGS if USE_TMA else BWD_DX_POINTER_CONFIGS)
+    # Triton will skip calling prune function if the autotune returns only one config, which breaks the determinism override here
+    # So we need to apply NVTE_DISABLE_TRITON_AUTOTUNING in the pruner instead
     if os.environ.get("NVTE_DISABLE_TRITON_AUTOTUNING", "0") == "1":
-        configs = configs[:1]
-    return configs
+        pruned_configs = pruned_configs[:1]
+    return pruned_configs
+
+
+def projection_bwd_dx_grid(M, K, meta, num_sms):
+    """Launch grid of `_mhc_projection_bwd_fused_dx` on a GPU with `num_sms` SMs.
+
+    Axis 0 has one program per BLOCK_SIZE_K slab of K. Axis 1 has as many programs as fit
+    PROGRAMS_PER_SM programs on every SM in total (at least one, at most one per M tile). Each
+    program loops over the M tiles pid_m, pid_m + num_programs(1), ... and so loads its
+    (phi * norm_weight) slab only once.
+    """
+    num_k = triton.cdiv(K, meta["BLOCK_SIZE_K"])
+    num_m = meta["PROGRAMS_PER_SM"] * num_sms // num_k
+    return (num_k, max(1, min(num_m, triton.cdiv(M, meta["BLOCK_SIZE_M"]), MAX_GRID_DIM_Y)))
 
 
 @triton.autotune(
     configs=projection_config_bwd_dx(),
-    key=["M", "K"],
+    key=["M", "K", "USE_TMA", "FUSE_GRAD_X_ACC"],
     # When FUSE_GRAD_X_ACC=True the kernel does a read-modify-write on grad_x_ptr; without
     # restore_value the autotune timing trials accumulate onto the buffer and corrupt it.
     restore_value=["grad_x_ptr"],
+    prune_configs_by={"early_config_prune": projection_prune_bwd_dx},
 )
 @triton.jit
 def _mhc_projection_bwd_fused_dx(
@@ -245,17 +282,21 @@ def _mhc_projection_bwd_fused_dx(
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
+    # Only used by the launch grid, see `projection_bwd_dx_grid`.
+    PROGRAMS_PER_SM: tl.constexpr,  # pylint: disable=unused-argument
     precision: tl.constexpr,
     FUSE_GRAD_X_ACC: tl.constexpr,
     HAS_NORM_WEIGHT: tl.constexpr,
+    USE_TMA: tl.constexpr,  # TMA load of x and TMA store of grad_x. Must be False with FUSE_GRAD_X_ACC.
 ):
-    pid_m = tl.program_id(axis=0)
-    pid_k = tl.program_id(axis=1)
+    pid_k = tl.program_id(axis=0)
+    pid_m = tl.program_id(axis=1)
 
     tl.assume(pid_m >= 0)
     tl.assume(pid_k >= 0)
     tl.assume(stride_xm > 0)
     tl.assume(stride_xk == 1)
+    tl.assume(stride_grad_xm > 0)
     tl.assume(stride_grad_hm == 32)
     tl.assume(stride_grad_hn == 1)
     tl.assume(stride_phin == K)
@@ -269,54 +310,76 @@ def _mhc_projection_bwd_fused_dx(
     tl.assume(BLOCK_SIZE_K % 32 == 0)
     tl.assume(BLOCK_SIZE_N == 32)
 
-    offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_k = pid_k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
     offs_n_full = tl.arange(0, BLOCK_SIZE_N)
-    mask_m = offs_m < M
     mask_k = offs_k < K
 
-    x_ptrs = x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk
-    x = tl.load(
-        x_ptrs, mask=mask_m[:, None] & mask_k[None, :], other=0.0
-    )  # (BLOCK_SIZE_M, BLOCK_SIZE_K)
-
-    grad_h_ptrs = (
-        grad_h_ptr + offs_m[:, None] * stride_grad_hm + offs_n_full[None, :] * stride_grad_hn
-    )
-    grad_h = tl.load(
-        grad_h_ptrs, mask=mask_m[:, None] & (offs_n_full[None, :] < N), other=0.0
-    )  # (BLOCK_SIZE_M, BLOCK_SIZE_N)
-
-    phi_ptrs = phi_ptr + offs_n_full[:, None] * stride_phin + offs_k[None, :] * stride_phik
-    offs_ms = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    grad_ms_ptrs = grad_ms_ptr + offs_ms * stride_grad_ms
-
+    # (phi * norm_weight) for this K slab, loaded and scaled once per program.
     phi = tl.load(
-        phi_ptrs, mask=(offs_n_full[:, None] < N) & mask_k[None, :], other=0.0
+        phi_ptr + offs_n_full[:, None] * stride_phin + offs_k[None, :] * stride_phik,
+        mask=(offs_n_full[:, None] < N) & mask_k[None, :],
+        other=0.0,
     )  # (BLOCK_SIZE_N, BLOCK_SIZE_K)
-
     if HAS_NORM_WEIGHT:
-        norm_weight_ptrs = norm_weight_ptr + offs_k * stride_norm_weight
-        norm_weight = tl.load(norm_weight_ptrs, mask=mask_k, other=0.0, cache_modifier=".ca").to(
-            phi.dtype
+        norm_weight = tl.load(
+            norm_weight_ptr + offs_k * stride_norm_weight, mask=mask_k, other=0.0
         )  # (BLOCK_SIZE_K,)
         phi = phi.to(tl.float32) * norm_weight.to(tl.float32)[None, :]
 
-    grad_ms = tl.load(
-        grad_ms_ptrs, mask=offs_ms < M, other=0.0, cache_modifier=".ca"
-    )  # (BLOCK_SIZE_M,)
+    if USE_TMA:
+        x_desc = tl.make_tensor_descriptor(
+            x_ptr, shape=[M, K], strides=[stride_xm, 1], block_shape=[BLOCK_SIZE_M, BLOCK_SIZE_K]
+        )
+        grad_x_desc = tl.make_tensor_descriptor(
+            grad_x_ptr,
+            shape=[M, K],
+            strides=[stride_grad_xm, 1],
+            block_shape=[BLOCK_SIZE_M, BLOCK_SIZE_K],
+        )
 
-    grad_x = x * (grad_ms * 2 / tl.cast(K, tl.float32))[:, None]
-    grad_x = tl.dot(
-        grad_h.to(phi.dtype), phi, acc=grad_x, input_precision=precision, out_dtype=tl.float32
-    )  # (BLOCK_SIZE_M, BLOCK_SIZE_K)
-    grad_x_ptrs = grad_x_ptr + offs_m[:, None] * stride_grad_xm + offs_k[None, :] * stride_grad_xk
-    if FUSE_GRAD_X_ACC:  # If fused gradient accumulation is enabled, the buffer is always fp32
-        grad_x_acc = tl.load(grad_x_ptrs, mask=mask_m[:, None] & mask_k[None, :], other=0.0)
-        grad_x = grad_x.to(tl.float32) + grad_x_acc
-    else:
-        grad_x = grad_x.to(x.dtype)
-    tl.store(grad_x_ptrs, grad_x, mask=mask_m[:, None] & mask_k[None, :])
+    inv_k2 = 2 / tl.cast(K, tl.float32)
+    # See `projection_bwd_dx_grid`: this program's M tiles are pid_m, pid_m + num_programs(1), ...
+    for m_tile in tl.range(pid_m, tl.cdiv(M, BLOCK_SIZE_M), tl.num_programs(axis=1)):
+        offs_m = m_tile * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+        mask_m = offs_m < M
+        if USE_TMA:
+            x = tl.load_tensor_descriptor(x_desc, [m_tile * BLOCK_SIZE_M, pid_k * BLOCK_SIZE_K])
+        else:
+            x = tl.load(
+                x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk,
+                mask=mask_m[:, None] & mask_k[None, :],
+                other=0.0,
+            )  # (BLOCK_SIZE_M, BLOCK_SIZE_K)
+        grad_h = tl.load(
+            grad_h_ptr + offs_m[:, None] * stride_grad_hm + offs_n_full[None, :] * stride_grad_hn,
+            mask=mask_m[:, None] & (offs_n_full[None, :] < N),
+            other=0.0,
+        )  # (BLOCK_SIZE_M, BLOCK_SIZE_N)
+        grad_ms = tl.load(
+            grad_ms_ptr + offs_m * stride_grad_ms, mask=mask_m, other=0.0
+        )  # (BLOCK_SIZE_M,)
+
+        grad_x = x * (grad_ms * inv_k2)[:, None]
+        grad_x = tl.dot(
+            grad_h.to(phi.dtype), phi, acc=grad_x, input_precision=precision, out_dtype=tl.float32
+        )  # (BLOCK_SIZE_M, BLOCK_SIZE_K)
+        if FUSE_GRAD_X_ACC:  # If fused gradient accumulation is enabled, the buffer is always fp32
+            grad_x_ptrs = (
+                grad_x_ptr + offs_m[:, None] * stride_grad_xm + offs_k[None, :] * stride_grad_xk
+            )
+            grad_x_acc = tl.load(grad_x_ptrs, mask=mask_m[:, None] & mask_k[None, :], other=0.0)
+            grad_x = grad_x.to(tl.float32) + grad_x_acc
+            tl.store(grad_x_ptrs, grad_x, mask=mask_m[:, None] & mask_k[None, :])
+        elif USE_TMA:
+            tl.store_tensor_descriptor(
+                grad_x_desc, [m_tile * BLOCK_SIZE_M, pid_k * BLOCK_SIZE_K], grad_x.to(x.dtype)
+            )
+        else:
+            tl.store(
+                grad_x_ptr + offs_m[:, None] * stride_grad_xm + offs_k[None, :] * stride_grad_xk,
+                grad_x.to(x.dtype),
+                mask=mask_m[:, None] & mask_k[None, :],
+            )
 
 
 def projection_config_bwd_dphi():
@@ -371,7 +434,9 @@ def projection_prune_bwd_dphi(configs, named_args, **kwargs):
         # stores grad_phi/grad_norm_weight instead of atomic-adding across split-M blocks.
         block_k = [128]
         block_m = align_to(M, 128)
-        step_m = [32]
+        # 128-row steps keep more bytes in flight per stage than 32; 32 is the fallback for GPUs
+        # whose shared memory does not fit two 128-row stages.
+        step_m = [128, 32]
         warps = [4]
         # Descending so that when autotuning is disabled (first config taken below), we pick
         # the deepest pipeline that fits in shared memory. stages=2 fits on any supported GPU.
@@ -450,6 +515,7 @@ def _mhc_projection_bwd_fused_dphi(
     BLOCK_SIZE_N: tl.constexpr,
     precision: tl.constexpr,
     USE_SPLIT_M: tl.constexpr,  # If True, reduce over split-M blocks via atomic_add (non-deterministic); else a single M block stores its result.
+    USE_TMA: tl.constexpr,  # If True, load x and grad_H tiles via TMA tensor descriptors.
 ):
     pid_k = tl.program_id(axis=0)
     pid_m = tl.program_id(axis=1)
@@ -479,21 +545,42 @@ def _mhc_projection_bwd_fused_dphi(
 
     grad_psi_acc = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_K), dtype=tl.float32)
 
+    if USE_TMA:
+        x_desc = tl.make_tensor_descriptor(
+            x_ptr, shape=[M, K], strides=[stride_xm, 1], block_shape=[STEP_SIZE_M, BLOCK_SIZE_K]
+        )
+        # Shape N, not BLOCK_SIZE_N: TMA zero-fills the padding columns, as the pointer path does.
+        grad_H_desc = tl.make_tensor_descriptor(
+            grad_H_ptr,
+            shape=[M, N],
+            strides=[stride_grad_Hm, 1],
+            block_shape=[STEP_SIZE_M, BLOCK_SIZE_N],
+        )
+
     m_start = pid_m * BLOCK_SIZE_M
     m_end = tl.minimum(m_start + BLOCK_SIZE_M, M)
-    for m_idx in range(0, tl.cdiv(m_end - m_start, STEP_SIZE_M)):
-        offs_m = m_start + m_idx * STEP_SIZE_M + tl.arange(0, STEP_SIZE_M)
-        mask_m = offs_m < M
-        x_ptrs = x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk
-        x = tl.load(
-            x_ptrs, mask=mask_m[:, None] & mask_k[None, :], other=0.0
-        )  # (STEP_SIZE_M, BLOCK_SIZE_K)
-        grad_H_ptrs = (
-            grad_H_ptr + offs_m[:, None] * stride_grad_Hm + offs_n_full[None, :] * stride_grad_Hn
-        )
-        grad_H = tl.load(
-            grad_H_ptrs, mask=mask_m[:, None] & mask_n[None, :], other=0.0
-        )  # (STEP_SIZE_M, BLOCK_SIZE_N)
+    for m_idx in tl.range(0, tl.cdiv(m_end - m_start, STEP_SIZE_M)):
+        m0 = m_start + m_idx * STEP_SIZE_M
+        if USE_TMA:
+            # Rows past M are zero-filled by TMA. With split-M, rows of the next M block would
+            # be read, so the lowering only enables TMA when a single M block covers all rows.
+            x = tl.load_tensor_descriptor(x_desc, [m0, pid_k * BLOCK_SIZE_K])
+            grad_H = tl.load_tensor_descriptor(grad_H_desc, [m0, 0])
+        else:
+            offs_m = m0 + tl.arange(0, STEP_SIZE_M)
+            mask_m = offs_m < m_end
+            x_ptrs = x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk
+            x = tl.load(
+                x_ptrs, mask=mask_m[:, None] & mask_k[None, :], other=0.0
+            )  # (STEP_SIZE_M, BLOCK_SIZE_K)
+            grad_H_ptrs = (
+                grad_H_ptr
+                + offs_m[:, None] * stride_grad_Hm
+                + offs_n_full[None, :] * stride_grad_Hn
+            )
+            grad_H = tl.load(
+                grad_H_ptrs, mask=mask_m[:, None] & mask_n[None, :], other=0.0
+            )  # (STEP_SIZE_M, BLOCK_SIZE_N)
 
         grad_psi_acc = tl.dot(
             tl.trans(grad_H, (1, 0)),
@@ -1329,7 +1416,9 @@ def aggregate_prune_bwd(_, named_args, **kwargs):
     block_m = [4]
     block_c = align_to(C, 64)
     step_c = [64]
-    warps = [1]
+    # Upstream's config stays first (taken when autotuning is disabled); 4 warps keep more loads in
+    # flight per SM and win on some shapes.
+    warps = [1, 4]
     stages = [2, 3, 4]
 
     pruned_configs = []
@@ -1650,8 +1739,10 @@ def expand_combine_prune_bwd(_, named_args, **kwargs):
     C = named_args.get("C", kwargs.get("C", None))
     block_m = [4]
     block_c = align_to(C, 32)
+    # Upstream's configs stay first (taken when autotuning is disabled); 4 warps keep more loads in
+    # flight per SM and win on some shapes.
     step_c = [64, 128]
-    warps = [1, 2]
+    warps = [1, 2, 4]
     stages = [2, 3]
 
     pruned_configs = []

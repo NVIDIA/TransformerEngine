@@ -23,6 +23,7 @@ from transformer_engine.common.triton.mhc import (
     _mhc_sinkhorn_bwd_fused_recompute,
     _mhc_sinkhorn_fwd_fused,
     _mhc_sinkhorn_bwd_fused,
+    projection_bwd_dx_grid,
 )
 from transformer_engine.pytorch.cpp_extensions.gemm import general_gemm
 from transformer_engine.pytorch.device import te_device_type
@@ -39,22 +40,17 @@ def _tma_aligned(t):
     return (t.stride(0) * t.element_size()) % 16 == 0 and t.data_ptr() % 16 == 0
 
 
-_tma_allocator_initialized = False
+def _tma_alloc_fn(
+    size: int, alignment: int, stream: Optional[int]
+):  # pylint: disable=unused-argument
+    return torch.empty(size, device=te_device_type(), dtype=torch.int8)
 
 
 def _init_tma_allocator():
-    # TMA descriptors require a global memory allocation. Registered once on first use.
-    global _tma_allocator_initialized  # pylint: disable=global-statement
-    if _tma_allocator_initialized:
-        return
-
-    def alloc_fn(
-        size: int, alignment: int, stream: Optional[int]
-    ):  # pylint: disable=unused-argument
-        return torch.empty(size, device=te_device_type(), dtype=torch.int8)
-
-    triton.set_allocator(alloc_fn)
-    _tma_allocator_initialized = True
+    # TMA descriptors require a global memory allocation. triton.set_allocator stores the
+    # allocator in a ContextVar, which is per thread: set it on every use, since the autograd
+    # engine runs the backward in its own threads.
+    triton.set_allocator(_tma_alloc_fn)
 
 
 def check_deterministic(operator: str, use_split_k: bool = False):
@@ -608,6 +604,11 @@ class mHCProjectionOp(torch.autograd.Function):
         else:
             grad_x = torch.empty((M, K), device=device, dtype=x.dtype)
 
+        # Same TMA gate as the forward. grad_H is (M, 32) fp32, so its rows are 16-byte aligned.
+        use_tma = _support_tma(x) and _tma_aligned(x) and _tma_aligned(grad_H)
+        if use_tma:
+            _init_tma_allocator()
+
         if norm_weight is not None:
             # With norm_weight, we need a fused kernel to perform GEMM and output both phi & norm_weight gradients
             # pylint: disable=unnecessary-lambda-assignment
@@ -649,6 +650,8 @@ class mHCProjectionOp(torch.autograd.Function):
                 BLOCK_SIZE_N=32,
                 precision="tf32" if ctx.use_tf32 else "ieee",
                 USE_SPLIT_M=ctx.use_split_k,
+                # TMA does not stop at the end of a split-M block, only at the end of the array.
+                USE_TMA=use_tma and not ctx.use_split_k,
             )
 
             grad_phi = grad_phi.to(phi.dtype)
@@ -661,11 +664,9 @@ class mHCProjectionOp(torch.autograd.Function):
             grad_phi = grad_phi.to(phi.dtype)
             grad_norm_weight = None
 
+        num_sms = torch.cuda.get_device_properties(device).multi_processor_count
         # pylint: disable=unnecessary-lambda-assignment
-        grid = lambda META: (
-            triton.cdiv(M, META["BLOCK_SIZE_M"]),
-            triton.cdiv(K, META["BLOCK_SIZE_K"]),
-        )
+        grid = lambda META: projection_bwd_dx_grid(M, K, META, num_sms)
 
         _mhc_projection_bwd_fused_dx[grid](
             x_ptr=x,
@@ -690,6 +691,8 @@ class mHCProjectionOp(torch.autograd.Function):
             stride_grad_hn=1,
             stride_grad_ms=1,
             BLOCK_SIZE_N=32,
+            # The fp32 read-modify-write of the accumulation buffer keeps pointer loads/stores.
+            USE_TMA=use_tma and ctx.fused_grad_x_acc_buffer is None,
             precision=ctx.precision,
             FUSE_GRAD_X_ACC=ctx.fused_grad_x_acc_buffer is not None,
             HAS_NORM_WEIGHT=norm_weight is not None,

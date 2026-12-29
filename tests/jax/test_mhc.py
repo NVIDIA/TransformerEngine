@@ -272,6 +272,104 @@ class TestMHCOps:
         monkeypatch.setenv("NVTE_JAX_MHC_USE_TMA", "1")
         assert mhc_ext._projection_fwd_use_tma(x, phi)
 
+    @pytest_parametrize_wrapper(
+        "b,s,C",
+        [
+            (8, 128, 16 * 64),
+            (13, 1, 16 * 128),
+            (2, 2048, 24 * 128),
+            (1, 4096, 4096),  # DeepSeek-V4 hidden size, K = 16384
+        ],
+    )
+    @pytest_parametrize_wrapper("has_norm_weight", [False, True])
+    def test_mhc_projection_tma_vs_pointer(self, monkeypatch, b, s, C, has_norm_weight):
+        """The TMA and pointer paths of the projection kernels (forward, dx, dphi) agree."""
+        from transformer_engine.jax.version_utils import (
+            TRITON_EXTENSION_GLOBAL_SCRATCH_MIN_JAX_VERSION,
+            jax_version_meet_requirement,
+        )
+        from jax._src.lib import gpu_triton
+
+        if gpu_triton.get_compute_capability(0) < 90 or not jax_version_meet_requirement(
+            TRITON_EXTENSION_GLOBAL_SCRATCH_MIN_JAX_VERSION
+        ):
+            pytest.skip("TMA needs sm90+ and a JAX whose Triton launcher allocates global scratch")
+        keys = jax.random.split(jax.random.PRNGKey(0), 5)
+        nC = N_STREAMS * C
+        x = _normal(keys[0], (s * b, nC), jnp.bfloat16)
+        phi = _normal(keys[1], (N_MIX, nC), jnp.float32, nC**-0.5)
+        norm_weight = 1.0 + _normal(keys[2], (nC,), jnp.float32, 0.1) if has_norm_weight else None
+        grad_h = _normal(keys[3], (s * b, H_PADDED_DIM), jnp.float32)
+        grad_ms = _normal(keys[4], (s * b,), jnp.float32)
+
+        def run():
+            # The TMA gate is read when the kernels are lowered.
+            jax.clear_caches()
+
+            def fwd_bwd(x, phi, norm_weight):
+                fn = lambda *a: mhc_projection(*a, use_tf32=True)
+                out, vjp = jax.vjp(fn, x, phi, norm_weight)
+                return out, vjp((grad_h, grad_ms))
+
+            (h, ms), grads = jax.jit(fwd_bwd)(x, phi, norm_weight)
+            return (h[:, :N_MIX], ms) + tuple(g for g in grads if g is not None)
+
+        monkeypatch.setenv("NVTE_JAX_MHC_USE_TMA", "1")
+        tma = run()
+        monkeypatch.setenv("NVTE_JAX_MHC_USE_TMA", "0")
+        pointer = run()
+        jax.clear_caches()
+
+        # grad_x is a per-element dot over N, the same in both paths. The other outputs are
+        # reductions over K or M whose order can differ between the configs the two paths
+        # autotune to.
+        assert jnp.array_equal(tma[2], pointer[2]), "x"
+        for name, a, b_ in zip(
+            ("h", "ms", "phi", "norm_weight"), tma[:2] + tma[3:], pointer[:2] + pointer[3:]
+        ):
+            assert_allclose(a, b_, rtol=1e-4, atol=1e-4, err_msg=name)
+
+    @pytest_parametrize_wrapper("b,s,C", [(8, 128, 16 * 64), (1, 4096, 4096)])
+    @pytest_parametrize_wrapper("has_norm_weight", [False, True])
+    @pytest_parametrize_wrapper("use_tma", ["0", "1"])
+    def test_mhc_projection_grad_h_padding(self, monkeypatch, b, s, C, has_norm_weight, use_tma):
+        """NaN in the padding columns (>= N_MIX) of grad_h does not reach any gradient."""
+        from transformer_engine.jax.version_utils import (
+            TRITON_EXTENSION_GLOBAL_SCRATCH_MIN_JAX_VERSION,
+            jax_version_meet_requirement,
+        )
+        from jax._src.lib import gpu_triton
+
+        if use_tma == "1" and (
+            gpu_triton.get_compute_capability(0) < 90
+            or not jax_version_meet_requirement(TRITON_EXTENSION_GLOBAL_SCRATCH_MIN_JAX_VERSION)
+        ):
+            pytest.skip("TMA needs sm90+ and a JAX whose Triton launcher allocates global scratch")
+        monkeypatch.setenv("NVTE_JAX_MHC_USE_TMA", use_tma)
+        jax.clear_caches()  # The TMA gate is read when the kernels are lowered.
+        keys = jax.random.split(jax.random.PRNGKey(0), 5)
+        nC = N_STREAMS * C
+        x = _normal(keys[0], (s * b, nC), jnp.bfloat16)
+        phi = _normal(keys[1], (N_MIX, nC), jnp.float32, nC**-0.5)
+        norm_weight = 1.0 + _normal(keys[2], (nC,), jnp.float32, 0.1) if has_norm_weight else None
+        grad_h = _normal(keys[3], (s * b, N_MIX), jnp.float32)
+        grad_ms = _normal(keys[4], (s * b,), jnp.float32)
+
+        @jax.jit
+        def grads(x, phi, norm_weight, grad_h):
+            fn = lambda *a: mhc_projection(*a, use_tf32=True)
+            _, vjp = jax.vjp(fn, x, phi, norm_weight)
+            return vjp((grad_h, grad_ms))
+
+        pad = jnp.zeros((s * b, H_PADDED_DIM - N_MIX), jnp.float32)
+        ref = grads(x, phi, norm_weight, jnp.concatenate([grad_h, pad], axis=-1))
+        out = grads(x, phi, norm_weight, jnp.concatenate([grad_h, pad + jnp.nan], axis=-1))
+        jax.clear_caches()
+        for g, g_ref in zip(out, ref):
+            if g_ref is not None:
+                assert jnp.all(jnp.isfinite(g))
+                assert jnp.array_equal(g, g_ref)
+
     @pytest_parametrize_wrapper("b,s,C", CONFIGS)
     @pytest_parametrize_wrapper("dtype", DTYPES)
     def test_mhc_scale(self, b, s, C, dtype):
