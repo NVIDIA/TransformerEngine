@@ -3,6 +3,7 @@
 # See LICENSE for license information.
 
 """Attention."""
+import collections
 from contextlib import nullcontext
 import math
 import os
@@ -108,6 +109,13 @@ _alibi_cache = {
 # policy sets so dynamically constructed batches do not grow the cache without bound.
 _THD_POLICY_VALIDATION_CACHE_LIMIT = 64
 _thd_policy_validation_cache = []
+
+# Inferring THD inter-sequence padding compares cu_seqlens values, which synchronizes
+# once. Share results across DPA layers, and reuse eager warm-up results during CUDA
+# graph capture, where values cannot be read. Entries hold their tensors, so the ids in
+# a key cannot be reused by other tensors while the entry is cached.
+_THD_PAD_BETWEEN_SEQS_CACHE_LIMIT = 64
+_thd_pad_between_seqs_cache = collections.OrderedDict()
 
 
 def _get_thd_policy_attention_backend(
@@ -230,6 +238,52 @@ def _validate_thd_policy_sequence_ids(policies: List[Dict[str, Any]], batch_size
     _thd_policy_validation_cache.append((batch_size, sequence_id_tensors, sequence_id_versions))
     if len(_thd_policy_validation_cache) > _THD_POLICY_VALIDATION_CACHE_LIMIT:
         _thd_policy_validation_cache.pop(0)
+
+
+def _infer_thd_pad_between_seqs(
+    cu_seqlens_q: Optional[torch.Tensor],
+    cu_seqlens_kv: Optional[torch.Tensor],
+    cu_seqlens_q_padded: Optional[torch.Tensor],
+    cu_seqlens_kv_padded: Optional[torch.Tensor],
+) -> bool:
+    """Infer whether THD sequences are separated by padding.
+
+    Padded cu_seqlens that are absent or alias the unpadded ones imply no padding.
+    Otherwise, eager calls compare values. CUDA graph capture reuses the result of an
+    eager call with the same unmodified tensors, or conservatively assumes padding.
+    """
+    pairs = tuple(
+        (cu_seqlens, cu_seqlens_padded)
+        for cu_seqlens, cu_seqlens_padded in (
+            (cu_seqlens_q, cu_seqlens_q_padded),
+            (cu_seqlens_kv, cu_seqlens_kv_padded),
+        )
+        if cu_seqlens_padded is not None and cu_seqlens_padded is not cu_seqlens
+    )
+    if not pairs:
+        return False
+    if any(cu_seqlens is None for cu_seqlens, _ in pairs):
+        return True
+
+    tensors = tuple(tensor for pair in pairs for tensor in pair)
+    versions = tuple(_get_thd_policy_tensor_version(tensor) for tensor in tensors)
+    key = (tuple(id(tensor) for tensor in tensors), versions)
+    if key in _thd_pad_between_seqs_cache:
+        _thd_pad_between_seqs_cache.move_to_end(key)
+        return _thd_pad_between_seqs_cache[key][1]
+
+    if is_graph_capturing():
+        return True
+
+    pad_between_seqs = not all(
+        cu_seqlens.dtype == cu_seqlens_padded.dtype and torch.equal(cu_seqlens, cu_seqlens_padded)
+        for cu_seqlens, cu_seqlens_padded in pairs
+    )
+    if None not in versions:
+        _thd_pad_between_seqs_cache[key] = (tensors, pad_between_seqs)
+        if len(_thd_pad_between_seqs_cache) > _THD_PAD_BETWEEN_SEQS_CACHE_LIMIT:
+            _thd_pad_between_seqs_cache.popitem(last=False)
+    return pad_between_seqs
 
 
 class _IdentityWithMaskedGradient(torch.autograd.Function):
@@ -2715,24 +2769,14 @@ class DotProductAttention(TransformerEngineBaseModule):
                 else None
             )
 
-            # Default pad_between_seqs auto-detect. For THD, infer presence of
-            # inter-sequence padding from whether padded cu_seqlens were supplied --
-            # sync-free, and stable across eager and CUDA graph capture (the auto-detect
-            # must return the same value in both modes for backend selection to match).
-            # If padded cu_seqlens are the *same object* as the unpadded ones, no real
-            # inter-sequence padding exists (only THD tail padding) -- treat as False so
-            # FlashAttention v2/v4 remain eligible.
+            # Default pad_between_seqs auto-detect. Value-equal padded cu_seqlens imply no
+            # inter-sequence padding, which keeps FlashAttention v2/v4 eligible and lets
+            # context parallelism skip per-rank padded cu_seqlens.
             if pad_between_seqs is None:
                 if qkv_format == "thd":
-                    if (
-                        cu_seqlens_q_padded is cu_seqlens_q
-                        and cu_seqlens_kv_padded is cu_seqlens_kv
-                    ):
-                        pad_between_seqs = False
-                    else:
-                        pad_between_seqs = (
-                            cu_seqlens_q_padded is not None or cu_seqlens_kv_padded is not None
-                        )
+                    pad_between_seqs = _infer_thd_pad_between_seqs(
+                        cu_seqlens_q, cu_seqlens_kv, cu_seqlens_q_padded, cu_seqlens_kv_padded
+                    )
                 else:
                     pad_between_seqs = False
 
