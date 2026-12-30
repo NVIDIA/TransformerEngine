@@ -1726,6 +1726,81 @@ def test_permutation_index_map_empty_input(te_dtype, use_torch_compile):
     )
 
 
+# Regression tests for #3981: the index-map permute/unpermute kernels use
+# unconditional 16-byte (float4) loads and stores, so hidden_size must be a
+# positive multiple of kElementsPerAccess (16 / element size). Widths below one
+# vector or with a remainder used to launch a zero-thread kernel or touch memory
+# past the end of the row.
+_INDEX_MAP_TORCH_DTYPES = [torch.float32, torch.float16]
+if te.is_bf16_available():
+    _INDEX_MAP_TORCH_DTYPES.append(torch.bfloat16)
+
+_INDEX_MAP_VECTOR_ELEMS = {
+    torch.float32: 4,
+    torch.float16: 8,
+    torch.bfloat16: 8,
+}
+
+
+def _index_map_hidden_size(dtype, kind):
+    elements_per_access = _INDEX_MAP_VECTOR_ELEMS[dtype]
+    if kind == "below_one_vector":
+        return elements_per_access // 2
+    if kind == "remainder":
+        return elements_per_access + 1
+    if kind == "boundary":
+        return elements_per_access
+    raise ValueError(f"Unknown hidden size kind: {kind}")
+
+
+def _index_map_inputs(dtype, hidden_size, num_tokens=2, topK=1, num_expert=4):
+    inp = torch.rand((num_tokens, hidden_size), dtype=dtype, device="cuda")
+    index = torch.randint(0, num_expert, (num_tokens, topK), dtype=torch.int32, device="cuda")
+    return inp, index, num_tokens * topK
+
+
+@pytest.mark.parametrize("dtype", _INDEX_MAP_TORCH_DTYPES)
+@pytest.mark.parametrize("kind", ["below_one_vector", "remainder"])
+def test_permutation_index_map_unaligned_hidden_size(dtype, kind):
+    hidden_size = _index_map_hidden_size(dtype, kind)
+    inp, index, num_out_tokens = _index_map_inputs(dtype, hidden_size)
+    with pytest.raises(RuntimeError, match="multiple of"):
+        te_permute(inp, index, num_out_tokens, map_type="index")
+
+
+@pytest.mark.parametrize("dtype", _INDEX_MAP_TORCH_DTYPES)
+@pytest.mark.parametrize("kind", ["below_one_vector", "remainder"])
+def test_unpermutation_index_map_unaligned_hidden_size(dtype, kind):
+    hidden_size = _index_map_hidden_size(dtype, kind)
+    # row_id_map does not depend on hidden_size, so build it with an aligned width.
+    aligned_inp, index, num_out_tokens = _index_map_inputs(
+        dtype, _index_map_hidden_size(dtype, "boundary")
+    )
+    _, row_id_map = te_permute(aligned_inp, index, num_out_tokens, map_type="index")
+    unaligned_inp = torch.rand((num_out_tokens, hidden_size), dtype=dtype, device="cuda")
+    with pytest.raises(RuntimeError, match="multiple of"):
+        te_unpermute(unaligned_inp, row_id_map, map_type="index")
+
+
+@pytest.mark.parametrize("dtype", _INDEX_MAP_TORCH_DTYPES)
+def test_permutation_index_map_aligned_hidden_size(dtype):
+    hidden_size = _index_map_hidden_size(dtype, "boundary")
+    inp, index, num_out_tokens = _index_map_inputs(dtype, hidden_size)
+    output, row_id_map = te_permute(inp, index, num_out_tokens, map_type="index")
+    assert output.shape == (num_out_tokens, hidden_size)
+    assert row_id_map.shape == (num_out_tokens,)
+
+
+@pytest.mark.parametrize("dtype", _INDEX_MAP_TORCH_DTYPES)
+def test_unpermutation_index_map_aligned_hidden_size(dtype):
+    hidden_size = _index_map_hidden_size(dtype, "boundary")
+    inp, index, num_out_tokens = _index_map_inputs(dtype, hidden_size)
+    permuted, row_id_map = te_permute(inp, index, num_out_tokens, map_type="index")
+    unpermuted = te_unpermute(permuted, row_id_map, map_type="index")
+    assert unpermuted.shape == inp.shape
+    torch.testing.assert_close(unpermuted, inp)
+
+
 @pytest.mark.parametrize("te_dtype", _te_dtypes)
 @pytest.mark.parametrize("num_tokens", [4096])
 @pytest.mark.parametrize("num_expert", [7, 16])
