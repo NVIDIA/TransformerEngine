@@ -352,7 +352,7 @@ class BatchedLinear(BasicOperation):
             raise ValueError("BatchedLinear does not support empty input matrices")
         return rows
 
-    def _validate_weight(self) -> None:
+    def _validate_parameters(self) -> None:
         expected_weight_shape = (self.batch_size, self.out_features, self.in_features)
         if tuple(self.weight.shape) != expected_weight_shape:
             raise ValueError(
@@ -365,9 +365,6 @@ class BatchedLinear(BasicOperation):
             raise ValueError("BatchedLinear requires a contiguous weight")
         if isinstance(self.weight, MXFP8TensorStorage) and self.weight._with_gemm_swizzled_scales:
             raise ValueError("BatchedLinear quantized weights must use compact MXFP8 scales")
-
-    def _validate_parameters(self) -> None:
-        self._validate_weight()
 
         if self.use_bias:
             if self.bias is None:
@@ -572,20 +569,18 @@ class BatchedLinear(BasicOperation):
         output = self._apply_bias(output, dtype).view(output_shape)
 
         if ctx.requires_grad:
-            use_module_weight_for_dgrad = (
-                input_requires_grad
-                and with_mxfp8_compute
+            save_weight = input_requires_grad and not (
+                with_mxfp8_compute
                 and gemm_w is self.weight
                 and isinstance(gemm_w, MXFP8TensorStorage)
             )
             ctx.save_for_backward(
                 (input_ if save_original_input else gemm_x) if weight_requires_grad else None,
-                None if use_module_weight_for_dgrad else (gemm_w if input_requires_grad else None),
+                gemm_w if save_weight else None,
             )
             ctx.input_requires_grad = input_requires_grad
             ctx.weight_requires_grad = weight_requires_grad
             ctx.bias_requires_grad = bias_requires_grad
-            ctx.use_module_weight_for_dgrad = use_module_weight_for_dgrad
             ctx.input_shape = tuple(input_.shape)
             ctx.output_shape = tuple(output_shape)
             ctx.rows = rows
@@ -628,22 +623,9 @@ class BatchedLinear(BasicOperation):
 
         grad_input = None
         if ctx.input_requires_grad:
-            if ctx.use_module_weight_for_dgrad:
-                self._validate_weight()
+            if w is None:
                 w = self.weight
-                if not devices_match(w.device, dy.device):
-                    raise ValueError(
-                        "BatchedLinear weight and grad output must be on the same device "
-                        f"(got {w.device} and {dy.device})"
-                    )
-                if not isinstance(w, MXFP8TensorStorage):
-                    raise RuntimeError(
-                        "BatchedLinear expected an MXFP8 weight for backward input gradient "
-                        f"(got {type(w).__name__})"
-                    )
                 self._validate_quantized_weight_usage(w, rowwise=False, columnwise=True)
-            elif w is None:
-                raise RuntimeError("BatchedLinear weight was not saved for input gradient")
             grad_input = torch.empty(
                 self._gemm_shape(ctx.rows, self.in_features),
                 dtype=ctx.dtype,
