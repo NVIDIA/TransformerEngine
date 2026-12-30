@@ -1576,6 +1576,58 @@ def cp_p2p_bwd_flash_attn(
     return dq, dk, dv
 
 
+def _p2p_stats_in_output_layout(stats, qkv_format, cu_seqlens_q_padded, num_tokens):
+    """Align ring statistics [B, H, S] or [H, T] with the output's query and head axes."""
+    if qkv_format != "thd":
+        return stats.movedim(2, qkv_format.index("s"))
+    if stats.ndim == 2:
+        return stats.transpose(0, 1)
+    # cuDNN uses dense statistics for THD on SM12x.
+    return dpa_utils.ConvertBSHDtoTHD.apply(
+        stats.transpose(1, 2).contiguous().unsqueeze(-1), cu_seqlens_q_padded, num_tokens
+    ).squeeze(-1)
+
+
+@jit_fuser
+def _p2p_apply_softmax_offset(
+    out, softmax_lse, softmax_offset, qkv_format, cu_seqlens_q, cu_seqlens_q_padded
+):
+    """Add one zero-valued sink to the merged output and natural-log normalizer."""
+    if cu_seqlens_q is not None:
+        # Padding statistics can be unwritten, or NaN after merging empty rows.
+        if softmax_lse.ndim == 2:
+            padding = dpa_utils.get_thd_padding_mask(
+                out.shape[0], cu_seqlens_q, cu_seqlens_q_padded
+            )
+        else:
+            lengths = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
+            positions = torch.arange(softmax_lse.shape[-1], device=out.device)
+            padding = positions >= lengths[:, None, None]
+        softmax_lse.masked_fill_(padding, -torch.inf)
+
+    alpha = softmax_offset.float().reshape(-1, 1)
+    scale = torch.sigmoid(softmax_lse - alpha)
+    torch.logaddexp(softmax_lse, alpha, out=softmax_lse)
+    scale = _p2p_stats_in_output_layout(scale, qkv_format, cu_seqlens_q_padded, out.shape[0])
+    # FP32 scale promotes the product before the in-place cast to the output dtype.
+    out.mul_(scale.unsqueeze(-1))
+    # A fully masked row may contain an undefined partial output, even at zero scale.
+    out.masked_fill_(scale.unsqueeze(-1) == 0, 0)
+
+
+@jit_fuser
+def _p2p_softmax_offset_grad(
+    out, dout, softmax_lse, softmax_offset, qkv_format, cu_seqlens_q_padded
+):
+    """Sum -P(sink) * <dO, O> over the queries on this rank in FP32."""
+    sink_prob = torch.exp(softmax_offset.float().reshape(-1, 1) - softmax_lse)
+    sink_prob = _p2p_stats_in_output_layout(
+        sink_prob, qkv_format, cu_seqlens_q_padded, out.shape[0]
+    )
+    dot = (out.float() * dout.float()).sum(dim=-1)
+    return -(dot * sink_prob).sum(dim=tuple(range(dot.ndim - 1)))
+
+
 class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
     """
     Attention implementation with context parallelism. Exchange KV between CP ranks
@@ -1622,6 +1674,8 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
         use_flash_attn_4,
         fp8_output,
         layer_number,
+        softmax_type,
+        softmax_offset,
     ):
         # pylint: disable=missing-function-docstring
 
@@ -1662,12 +1716,23 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
             cu_seqlens_q_padded, cu_seqlens_kv_padded = None, None
             if use_fused_attention:
                 batch_dim = qkv_format.index("b")
-                cu_seqlens_q, cu_seqlens_q_half = _get_cu_seqlens_info_with_cp(
-                    q.shape[batch_dim], max_seqlen_q, cp_size, cu_seqlens_q
-                )
-                cu_seqlens_kv, cu_seqlens_kv_half = _get_cu_seqlens_info_with_cp(
-                    q.shape[batch_dim], max_seqlen_kv, cp_size, cu_seqlens_kv
-                )
+                if "padding" in attn_mask_type:
+                    # Partition actual lengths by the two chunks owned by each rank,
+                    # just as for THD, with a fixed storage capacity per sequence.
+                    pad_between_seqs = True
+                    cu_seqlens_q_padded = dpa_utils.get_full_cu_seqlens(
+                        q.shape[batch_dim], q.shape[seq_dim], q.device
+                    )
+                    cu_seqlens_kv_padded = dpa_utils.get_full_cu_seqlens(
+                        k.shape[batch_dim], k.shape[seq_dim], k.device
+                    )
+                else:
+                    cu_seqlens_q, cu_seqlens_q_half = _get_cu_seqlens_info_with_cp(
+                        q.shape[batch_dim], max_seqlen_q, cp_size, cu_seqlens_q
+                    )
+                    cu_seqlens_kv, cu_seqlens_kv_half = _get_cu_seqlens_info_with_cp(
+                        q.shape[batch_dim], max_seqlen_kv, cp_size, cu_seqlens_kv
+                    )
         else:
             cu_seqlens_q_padded = cu_seqlens_q_padded // cp_size
             cu_seqlens_kv_padded = cu_seqlens_kv_padded // cp_size
@@ -2155,6 +2220,12 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                     if use_fused_attention:
                         # [b, h, sq, 1] -> [b, h, sq] or [t, h, 1] -> [t, h]
                         softmax_lse_per_step[(i - 1) % 2].squeeze_(-1)
+                        if softmax_type != "vanilla" and "padding" in attn_mask_type:
+                            # Empty KV tiles have zero output and LSE = -inf. Use a finite
+                            # log-zero so merging two empty tiles never subtracts -inf from -inf.
+                            softmax_lse_per_step[(i - 1) % 2].clamp_min_(
+                                torch.finfo(torch.float32).min
+                            )
                         if softmax_lse_in_packed_format:
                             softmax_lse_per_step[(i - 1) % 2] = (
                                 softmax_lse_per_step[(i - 1) % 2].transpose(0, 1).contiguous()
@@ -2259,6 +2330,26 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
 
         # Save the rank-local output for backward before restoring the A2A layout.
         out = out.view(post_a2a_o_shape)
+        if softmax_type != "vanilla":
+            # Each tile used vanilla softmax. Save the adjusted O and LSE so vanilla
+            # backward reconstructs both exp(score - LSE) and <dO, O> with the sink.
+            if softmax_offset is None:
+                softmax_offset = softmax_lse.new_zeros(1)
+            if return_max_logit:
+                # cuDNN includes the sink in its per-head maximum.
+                sink_max = softmax_offset.flatten().to(max_logit.dtype)
+                if "padding" in attn_mask_type:
+                    # A completely padded batch has no logits, including the sink.
+                    sink_max = sink_max.masked_fill(cu_seqlens_q[-1] == 0, -torch.inf)
+                max_logit = torch.maximum(max_logit, sink_max)
+            _p2p_apply_softmax_offset(
+                out,
+                softmax_lse,
+                softmax_offset,
+                qkv_format,
+                cu_seqlens_q_per_step[0] if "padding" in attn_mask_type else None,
+                cu_seqlens_q_padded,
+            )
         if qkv_format == "thd" and pad_between_seqs and not use_fused_attention:
             # Partial-output correction can write FA3/FA4 padding rows.
             _zero_thd_padding((out,), cu_seqlens_q_per_step[0], cu_seqlens_q_padded)
@@ -2367,6 +2458,11 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
             *fp8_tensors,
             *f16_tensors,
             softmax_lse,
+            (
+                softmax_offset
+                if softmax_type == "learnable" and softmax_offset.requires_grad
+                else None
+            ),
             cu_seqlens_q_padded,
             cu_seqlens_kv_padded,
             *cu_seqlens_q_per_step,
@@ -2479,6 +2575,7 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
             kv,
             out,
             softmax_lse,
+            softmax_offset,
             cu_seqlens_q_padded,
             cu_seqlens_kv_padded,
             *other_tensors,
@@ -2510,6 +2607,16 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
         else:
             attn_dbias = None
             attn_dbias_ = None
+
+        d_softmax_offset = None
+        if softmax_offset is not None:
+            d_softmax_offset = _p2p_softmax_offset_grad(
+                out, dout, softmax_lse, softmax_offset, ctx.qkv_format, cu_seqlens_q_padded
+            )
+            torch.distributed.all_reduce(
+                d_softmax_offset, op=torch.distributed.ReduceOp.SUM, group=ctx.cp_group
+            )
+            d_softmax_offset = d_softmax_offset.view_as(softmax_offset).to(softmax_offset.dtype)
 
         # set up softmax_lse
         softmax_lse_ = None
@@ -3198,6 +3305,8 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
             None,
             None,
             None,
+            None,
+            d_softmax_offset,
         )
 
 
@@ -5632,6 +5741,20 @@ def attn_forward_func_with_cp(
 
     """
 
+    # Check the requested mode before collapsing singleton hierarchical groups.
+    if softmax_type != "vanilla":
+        assert softmax_type in ("off-by-one", "learnable"), f"Unsupported {softmax_type=}!"
+        assert (
+            use_fused_attention and not deterministic
+        ), f"Context parallelism requires non-deterministic FusedAttention for {softmax_type=}!"
+        assert cp_comm_type == "a2a" or (
+            cp_comm_type == "p2p" and not fp8
+        ), f"Context parallelism does not support {softmax_type=} with {cp_comm_type=} and {fp8=}!"
+        if softmax_type == "learnable" and (
+            softmax_offset is None or softmax_offset.numel() != q.shape[-2]
+        ):
+            raise ValueError("Learnable softmax requires one softmax_offset per query head.")
+
     if cp_comm_type == "a2a+p2p":
         assert (
             isinstance(cp_group, list) and len(cp_group) == 2
@@ -5704,12 +5827,6 @@ def attn_forward_func_with_cp(
         "all_gather",
     ], f"Context parallelism does not support sliding window attention with {cp_comm_type=}!"
 
-    assert (
-        softmax_type == "vanilla" or use_fused_attention
-    ), f"Context parallelism only supports {softmax_type=} with FusedAttention backend!"
-    assert (
-        softmax_type == "vanilla" or cp_comm_type == "a2a"
-    ), f"Context parallelism only supports {softmax_type=} with cp_comm_type = 'a2a'!"
     args = [
         is_training,
         q,
@@ -5746,6 +5863,8 @@ def attn_forward_func_with_cp(
             use_flash_attn_4,
             fp8_output,
             layer_number,
+            softmax_type,
+            softmax_offset,
         ]
         out = AttnFuncWithCPAndKVP2P.apply(*args)
     elif cp_comm_type == "all_gather":

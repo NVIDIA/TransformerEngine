@@ -1240,8 +1240,8 @@ def get_attention_backend(
     # no               | off-by-one   | FusedAttention, UnfusedDotProductAttention
     # no               | learnable    | FusedAttention, UnfusedDotProductAttention
     # yes              | vanilla      | FusedAttention, FlashAttention
-    # yes              | off-by-one   | FusedAttention
-    # yes              | learnable    | FusedAttention
+    # yes              | off-by-one   | FusedAttention (a2a, or p2p in FP16/BF16)
+    # yes              | learnable    | FusedAttention (a2a, or p2p in FP16/BF16)
     if softmax_type != "vanilla":
         logger.debug("Disabling FlashAttention for softmax_type = %s", softmax_type)
         use_flash_attention = False
@@ -1261,7 +1261,10 @@ def get_attention_backend(
                     softmax_type,
                 )
                 use_unfused_attention = False
-        if context_parallel and cp_comm_type != "a2a":
+        if context_parallel and (
+            cp_comm_type not in ("a2a", "p2p")
+            or (cp_comm_type == "p2p" and fp8 and fp8_meta["recipe"].fp8_dpa)
+        ):
             logger.debug(
                 "Disabling FusedAttention for context parallelism with softmax_type = %s and"
                 " cp_comm_type = %s",
@@ -1277,11 +1280,12 @@ def get_attention_backend(
     #            |     no_mask, causal         |                          |
     #            | cross-attention:            |                          |
     #            |     no_mask                 |                          |
+    # bshd, sbhd | padding, padding_causal     | no_bias                  | FusedAttention (P2P sinks)
     # thd        | self-attention:             | no_bias                  | FlashAttention, FusedAttention
     #            |     padding, padding_causal |                          | if no padding between sequences,
     #            | cross-attention:            |                          | FusedAttention
     #            |     padding                 |                          | if there is padding between sequences
-    # Note: context parallelism requires seq_len % (cp_size * 2) == 0 for each sequence in q, k, v.
+    # Each physical sequence length in q, k, v must be divisible by cp_size * 2.
     if context_parallel and use_unfused_attention:
         logger.debug(
             "Disabling UnfusedDotProductAttention as it does not support context parallelism"
@@ -1664,6 +1668,10 @@ def get_attention_backend(
         model_dtype = qkv_dtype
         if model_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
             model_dtype = nominal_dtype if nominal_dtype is not None else torch.bfloat16
+        # P2P applies the sink once, after merging the vanilla ring steps.
+        kernel_softmax_type = SoftmaxType[softmax_type]
+        if context_parallel and cp_comm_type == "p2p":
+            kernel_softmax_type = SoftmaxType["vanilla"]
         base_fused_attn_kwargs = {
             "is_training": is_training,
             "requires_backward": attention_params.requires_backward,
@@ -1675,7 +1683,7 @@ def get_attention_backend(
             "window_size_left": window_size[0],
             "window_size_right": window_size[1],
             "bottom_right_diagonal": bottom_right_diagonal,
-            "softmax_type": SoftmaxType[softmax_type],
+            "softmax_type": kernel_softmax_type,
             "scaling_mode": scaling_mode,
             "dropout": attention_dropout,
             "attn_scale": softmax_scale,

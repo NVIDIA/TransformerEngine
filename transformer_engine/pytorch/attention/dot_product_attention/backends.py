@@ -2760,8 +2760,10 @@ class FusedAttention(torch.nn.Module):
         # v.shape[0] = q.shape[0], and cu_seqlens_q.shape = cu_seqlens_kv.shape = [4]
         if q_format in ["bshd", "sbhd"] or kv_format in ["bshd", "sbhd"]:
             batch_size = query_layer.shape[0] if q_format == "bshd" else query_layer.shape[1]
-            cu_seqlens_q = cu_seqlens_q[: batch_size + 1]
-            cu_seqlens_kv = cu_seqlens_kv[: batch_size + 1]
+            if cu_seqlens_q is not None:
+                cu_seqlens_q = cu_seqlens_q[: batch_size + 1]
+            if cu_seqlens_kv is not None:
+                cu_seqlens_kv = cu_seqlens_kv[: batch_size + 1]
 
         page_table = None
         if inference_params is None:
@@ -2777,9 +2779,9 @@ class FusedAttention(torch.nn.Module):
                 max_seqlen_q *= cp_size
                 max_seqlen_kv *= cp_size
                 if "padding" in attn_mask_type:
-                    assert (
-                        not context_parallel
-                    ), "Padding mask not supported with context parallelism!"
+                    assert not context_parallel or (
+                        cp_comm_type == "p2p" and self.softmax_type != "vanilla"
+                    ), "Dense padding with context parallelism requires P2P sink attention."
                     if cu_seqlens_q is None or cu_seqlens_kv is None:
                         if attention_mask is None:
                             raise RuntimeError(

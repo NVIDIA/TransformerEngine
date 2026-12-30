@@ -811,14 +811,20 @@ class DotProductAttention(TransformerEngineBaseModule):
                    where :math:`\alpha` is a learnable parameter of shape ``[h]``.
 
                  ``'off-by-one'`` and ``'learnable'`` softmax types are also called sink attention
-                 (``'zero sink'`` and ``'learnable sink'``).
+                 (``'zero sink'`` and ``'learnable sink'``). With context parallelism, sink
+                 attention requires non-deterministic FusedAttention and ``cp_comm_type="a2a"``
+                 or ``"p2p"``. P2P supports FP16 and BF16 and sums the learnable offset
+                 gradient across the context-parallel group. For dense P2P padding masks,
+                 provide global sequence lengths or a full-sequence padding mask. For THD,
+                 maximum sequence lengths must include the physical padding for each sequence.
 
     return_max_logit : Optional[bool], default = False
                      If true, returns the maximum attention score that can be used in a Muon optimizer to
                      rescale the Q and K projection weights (see `Muon is Scalable for LLM Training
                      <https://arxiv.org/pdf/2502.16982>`_).
                      :math:`\text{max_logit} = \max(S)`, where :math:`S = \text{mask}(Q \cdot K^T \cdot \text{softmax_scale} + \text{bias})` of shape ``[b, h, s_q, s_kv]``,
-                     and :math:`\text{max_logit}` is of shape ``[h]``.
+                     and :math:`\text{max_logit}` is of shape ``[h]``. With sink attention,
+                     FusedAttention includes the sink logit in the maximum.
     name : Optional[str], default = None
                 module instance name.
 
