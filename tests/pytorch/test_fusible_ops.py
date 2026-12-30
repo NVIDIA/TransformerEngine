@@ -731,6 +731,199 @@ class TestExtraTensorChannels:
         torch.testing.assert_close(x.grad, expected_dx)
         torch.testing.assert_close(body.bias.grad, dy)
 
+    @staticmethod
+    def _shared_expert_models(size: int, in_place: bool = False, **kwargs):
+        """Return a shared expert model, its routed op and its shared branch.
+
+        The model is fork, shared branch, swap, routed op, add. ``in_place`` is
+        passed to the fork and the add.
+        """
+        routed = te_ops.Linear(size, size, **kwargs)
+        shared = te_ops.Sequential(
+            te_ops.Linear(size, size, **kwargs), te_ops.ReLU(), te_ops.Linear(size, size, **kwargs)
+        )
+        fork = te_ops.MakeExtraOutput(in_place=in_place)
+        fork.set_extra_output_channel(0, "moe_in", output_to_caller=False)
+        swap = te_ops.SwapMainWithExtra()
+        swap.set_extra_input_channel(0, "moe_in")
+        swap.set_extra_output_channel(0, "shared_out", output_to_caller=False)
+        add_shared = te_ops.AddExtraInput(in_place=in_place)
+        add_shared.set_extra_input_channel(0, "shared_out")
+        model = te_ops.Sequential(fork, shared[0], shared[1], shared[2], swap, routed, add_shared)
+        return model, routed, shared
+
+    @staticmethod
+    def _freeze_shared_expert_ops(model, frozen: Optional[str]) -> None:
+        """Freeze the parameters of one part of a model from ``_shared_expert_models``."""
+        # Ops are fork, shared branch (3 ops), swap, routed op, add
+        ops = list(model)
+        groups = {"routed": ops[5:6], "shared": ops[1:4], "prefix": ops[1:2]}
+        for op in groups.get(frozen, []):
+            for param in op.parameters():
+                param.requires_grad_(False)
+
+    @pytest.mark.parametrize("requires_grad", (True, False))
+    @pytest.mark.parametrize("freeze_shared_weight", (True, False))
+    @pytest.mark.parametrize("in_place", (True, False))
+    @pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
+    def test_shared_expert_branch(
+        self,
+        requires_grad: bool,
+        freeze_shared_weight: bool,
+        in_place: bool,
+        dtype: torch.dtype,
+        size: int = 32,
+        tokens: int = 16,
+    ) -> None:
+        """Output and gradients match applying the routed op and the shared branch directly."""
+        kwargs = dict(device="cuda", dtype=dtype)
+        model, routed, shared = self._shared_expert_models(size, in_place, **kwargs)
+        x = torch.randn(tokens, size, requires_grad=requires_grad, **kwargs)
+        for param in model.parameters():
+            param.requires_grad_(requires_grad)
+        if freeze_shared_weight:
+            shared[0].weight.requires_grad_(False)
+        y = model(x)
+
+        ref = routed(x) + shared(x)
+        # FP32 GEMMs may run in TF32.
+        tols = dict(rtol=1e-2, atol=1e-2) if dtype == torch.float32 else dict(rtol=5e-2, atol=5e-2)
+        torch.testing.assert_close(y, ref, **tols)
+        if not requires_grad:
+            assert not y.requires_grad
+            return
+
+        dy = torch.randn_like(y)
+        y.backward(dy)
+        params = [param for param in model.parameters() if param.requires_grad]
+        grads = [param.grad.clone() for param in params]
+        x_grad = x.grad.clone()
+        for param in params:
+            param.grad = None
+        x.grad = None
+        ref.backward(dy)
+        torch.testing.assert_close(x_grad, x.grad, **tols)
+        for param, grad in zip(params, grads):
+            torch.testing.assert_close(grad, param.grad, **tols)
+
+    def test_shared_expert_branch_no_grad(self, size: int = 32, tokens: int = 16) -> None:
+        """The forward pass under no_grad matches applying the ops directly."""
+        kwargs = dict(device="cuda", dtype=torch.float32)
+        model, routed, shared = self._shared_expert_models(size, **kwargs)
+        x = torch.randn(tokens, size, **kwargs)
+        with torch.no_grad():
+            y = model(x)
+            ref = routed(x) + shared(x)
+        torch.testing.assert_close(y, ref, rtol=1e-2, atol=1e-2)
+
+    @pytest.mark.parametrize("frozen", (None, "routed", "shared", "prefix"))
+    def test_shared_expert_branch_input_no_grad(
+        self,
+        frozen: Optional[str],
+        size: int = 32,
+        tokens: int = 16,
+    ) -> None:
+        """Parameter gradients match the direct computation when the input has no grad."""
+        kwargs = dict(device="cuda", dtype=torch.float32)
+        model, routed, shared = self._shared_expert_models(size, **kwargs)
+        self._freeze_shared_expert_ops(model, frozen)
+        x = torch.randn(tokens, size, **kwargs)
+        dy = torch.randn(tokens, size, **kwargs)
+        model(x).backward(dy)
+        params = [param for param in model.parameters() if param.requires_grad]
+        grads = [param.grad.clone() for param in params]
+        for param in params:
+            param.grad = None
+        (routed(x) + shared(x)).backward(dy)
+        for param, grad in zip(params, grads):
+            torch.testing.assert_close(grad, param.grad, rtol=1e-2, atol=1e-2)
+
+    @pytest.mark.parametrize("quantization", [q for q in _quantization_list if q is not None])
+    @pytest.mark.parametrize("frozen", (None, "routed", "shared"))
+    @pytest.mark.parametrize("input_requires_grad", (True, False))
+    @pytest.mark.parametrize("in_place", (True, False))
+    def test_shared_expert_branch_quantized(
+        self,
+        quantization: str,
+        frozen: Optional[str],
+        input_requires_grad: bool,
+        in_place: bool,
+        size: int = 128,
+        tokens: int = 128,
+    ) -> None:
+        """Quantized output and gradients match applying the ops directly."""
+        maybe_skip_quantization(quantization, dims=(tokens, size), device="cuda")
+        recipe = make_recipe(quantization)
+        kwargs = dict(device="cuda", dtype=torch.bfloat16)
+        model, _, _ = self._shared_expert_models(size, in_place, **kwargs)
+        # Reference model with copied weights, since recipe state is per op.
+        ref_model, ref_routed, ref_shared = self._shared_expert_models(size, **kwargs)
+        with torch.no_grad():
+            for ref_param, param in zip(ref_model.parameters(), model.parameters()):
+                ref_param.copy_(param)
+        for module in (model, ref_model):
+            self._freeze_shared_expert_ops(module, frozen)
+        x = torch.randn(tokens, size, requires_grad=input_requires_grad, **kwargs)
+        dy = torch.randn(tokens, size, **kwargs)
+
+        def run(fn, module):
+            params = [param for param in module.parameters() if param.requires_grad]
+            x.grad = None
+            for param in params:
+                param.grad = None
+            with te.autocast(recipe=recipe):
+                y = fn()
+            y.backward(dy)
+            x_grad = [x.grad.clone()] if input_requires_grad else []
+            return [y.detach(), *x_grad, *(param.grad.clone() for param in params)]
+
+        got = run(lambda: model(x), model)
+        ref = run(lambda: ref_routed(x) + ref_shared(x), ref_model)
+        for got_tensor, ref_tensor in zip(got, ref):
+            torch.testing.assert_close(got_tensor, ref_tensor, **quantization_tols(quantization))
+
+    @pytest.mark.parametrize("in_place", (True, False))
+    def test_shared_expert_branch_main_grad(
+        self,
+        in_place: bool,
+        size: int = 32,
+        tokens: int = 16,
+    ) -> None:
+        """Weight gradients of the routed op and the shared branch accumulate into main_grad."""
+        model, routed, shared = self._shared_expert_models(
+            size, in_place, device="cuda", dtype=torch.float32, accumulate_into_main_grad=True
+        )
+        weights = [routed.weight, shared[0].weight, shared[2].weight]
+        x = torch.randn(tokens, size, device="cuda", requires_grad=True)
+        dy = torch.randn(tokens, size, device="cuda")
+
+        def run(fn):
+            MegatronTrainingHelper.init_main_grad_buffers(
+                weights, fill_value=0.0, overwrite_main_grad=False
+            )
+            fn().backward(dy)
+            return [weight.main_grad.clone() for weight in weights]
+
+        got = run(lambda: model(x))
+        for weight in weights:
+            assert weight.grad is None and weight.grad_added_to_main_grad is True
+        ref = run(lambda: routed(x) + shared(x))
+        for got_grad, ref_grad in zip(got, ref):
+            torch.testing.assert_close(got_grad, ref_grad, rtol=1e-2, atol=1e-2)
+
+    def test_swap_main_with_extra_missing_grad(self, size: int = 16) -> None:
+        """An unconsumed hidden extra output of SwapMainWithExtra is reported in backward."""
+        fork = te_ops.MakeExtraOutput()
+        fork.set_extra_output_channel(0, "fork_out", output_to_caller=False)
+        swap = te_ops.SwapMainWithExtra()
+        swap.set_extra_input_channel(0, "fork_out")
+        swap.set_extra_output_channel(0, "unused", output_to_caller=False)
+        model = te_ops.Sequential(fork, te_ops.Bias(size=size, device="cuda"), swap)
+        x = torch.rand((size,), device="cuda", requires_grad=True)
+        y = model(x)
+        with pytest.raises(RuntimeError, match="requires a gradient"):
+            y.backward(torch.rand_like(y))
+
     @pytest.mark.parametrize("output_to_caller", (True, False))
     def test_unconsumed_extra_output(
         self,

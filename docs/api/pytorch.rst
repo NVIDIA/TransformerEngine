@@ -308,6 +308,8 @@ Operation fuser
 
 .. autoapiclass:: transformer_engine.pytorch.ops.MakeExtraOutput
 
+.. autoapiclass:: transformer_engine.pytorch.ops.SwapMainWithExtra
+
 .. autoapiclass:: transformer_engine.pytorch.ops.QGELU
 
 .. autoapiclass:: transformer_engine.pytorch.ops.QGEGLU
