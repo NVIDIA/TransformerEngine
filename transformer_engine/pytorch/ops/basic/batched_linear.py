@@ -452,9 +452,10 @@ class BatchedLinear(BasicOperation):
     def _validate_quantized_weight_usage(
         weight: MXFP8TensorStorage,
         *,
-        columnwise: bool,
+        rowwise: bool = True,
+        columnwise: bool = False,
     ) -> None:
-        if weight._rowwise_data is None or weight._rowwise_scale_inv is None:
+        if rowwise and (weight._rowwise_data is None or weight._rowwise_scale_inv is None):
             raise RuntimeError("BatchedLinear MXFP8 weight is missing row-wise data")
         if columnwise and (weight._columnwise_data is None or weight._columnwise_scale_inv is None):
             raise RuntimeError(
@@ -520,7 +521,7 @@ class BatchedLinear(BasicOperation):
                 # MXFP8 compute requires MXFP8 weight
                 w = maybe_dequantize(w, dtype)
             else:
-                self._validate_quantized_weight_usage(w, columnwise=input_requires_grad)
+                self._validate_quantized_weight_usage(w, rowwise=True, columnwise=False)
         elif not is_quantized_tensor(w):
             w = maybe_dequantize(w, dtype)
 
@@ -568,10 +569,23 @@ class BatchedLinear(BasicOperation):
         output = self._apply_bias(output, dtype).view(output_shape)
 
         if ctx.requires_grad:
-            ctx.save_for_backward(
-                (input_ if save_original_input else gemm_x) if weight_requires_grad else None,
-                gemm_w if input_requires_grad else None,
-            )
+            saved_input = None
+            if weight_requires_grad:
+                saved_input = input_ if save_original_input else gemm_x
+                if with_quantized_compute and not save_original_input:
+                    saved_input.update_usage(rowwise_usage=False, columnwise_usage=True)
+
+            saved_weight = None
+            if input_requires_grad and not (
+                with_mxfp8_compute
+                and gemm_w is self.weight
+                and isinstance(gemm_w, MXFP8TensorStorage)
+            ):
+                saved_weight = gemm_w
+                if with_quantized_compute and saved_weight is not self.weight:
+                    saved_weight.update_usage(rowwise_usage=False, columnwise_usage=True)
+
+            ctx.save_for_backward(saved_input, saved_weight)
             ctx.input_requires_grad = input_requires_grad
             ctx.weight_requires_grad = weight_requires_grad
             ctx.bias_requires_grad = bias_requires_grad
@@ -618,7 +632,8 @@ class BatchedLinear(BasicOperation):
         grad_input = None
         if ctx.input_requires_grad:
             if w is None:
-                raise RuntimeError("BatchedLinear weight was not saved for input gradient")
+                w = self.weight
+                self._validate_quantized_weight_usage(w, rowwise=False, columnwise=True)
             grad_input = torch.empty(
                 self._gemm_shape(ctx.rows, self.in_features),
                 dtype=ctx.dtype,
