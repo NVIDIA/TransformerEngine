@@ -2726,6 +2726,7 @@ class FusedAttention(torch.nn.Module):
         packed_kv: Optional[torch.Tensor] = None,
         bf16_backward: bool = False,
         load_balancing_strategy=CPLoadBalancingStrategy.DUAL_CHUNK_SWAP,
+        use_p2p_fwd_a2a_bwd: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """fused attention fprop"""
         assert (
@@ -2893,6 +2894,7 @@ class FusedAttention(torch.nn.Module):
                     layer_number=self.layer_number,
                     return_max_logit=self.return_max_logit,
                     load_balancing_strategy=load_balancing_strategy,
+                    use_p2p_fwd_a2a_bwd=use_p2p_fwd_a2a_bwd,
                 )
         elif score_mod is not None:
             output = FusedAttentionWithScoreModFunc.apply(

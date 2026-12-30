@@ -186,13 +186,18 @@ class PoolWorker:
     # flake patterns in JUnit XML for offline analysis.
     _MAX_RETRIES = 1
 
-    def submit(self, kwargs: dict, timeout: float = POOL_SUBMIT_TIMEOUT_SEC) -> None:
+    def submit(
+        self,
+        kwargs: dict,
+        timeout: float = POOL_SUBMIT_TIMEOUT_SEC,
+        worker: str = "run_dpa_with_cp",
+    ) -> None:
         # Attribute retries without changing test signatures or the worker protocol.
         test_id = os.environ.get("PYTEST_CURRENT_TEST", "<unknown>").removesuffix(" (call)")
         first_err = None
         for attempt in range(self._MAX_RETRIES + 1):
             try:
-                self._submit_once(kwargs, timeout)
+                self._submit_once(kwargs, timeout, worker)
                 if attempt:
                     sys.stderr.write(
                         f"[POOL-RETRY-PASS] status=recovered test={test_id!r} "
@@ -235,9 +240,9 @@ class PoolWorker:
                 sys.stderr.flush()
         raise first_err  # unreachable; loop either returns or raises
 
-    def _submit_once(self, kwargs: dict, timeout: float) -> None:
+    def _submit_once(self, kwargs: dict, timeout: float, worker: str) -> None:
         self._ensure_alive()
-        req = json.dumps({"op": "run", "kwargs": kwargs}) + "\n"
+        req = json.dumps({"op": "run", "worker": worker, "kwargs": kwargs}) + "\n"
         try:
             self.proc.stdin.write(req)
             self.proc.stdin.flush()
@@ -319,11 +324,11 @@ def cp_pool():
         p.shutdown()
 
 
-def _submit(pool: PoolWorker, **kwargs) -> None:
+def _submit(pool: PoolWorker, worker: str = "run_dpa_with_cp", **kwargs) -> None:
     # run_dpa_with_cp expects all kwargs as strings (it does e.g.
     # `fp8_bwd == "True"`), matching the old argv-based path. Serialize
     # everything as strings so we don't accidentally change semantics.
-    pool.submit({k: str(v) for k, v in kwargs.items()})
+    pool.submit({k: str(v) for k, v in kwargs.items()}, worker=worker)
 
 
 dtypes = ["bf16", "fp16"]
@@ -832,6 +837,85 @@ def test_cp_with_flash_attention_no_load_balance(cp_pool, model):
         cp_comm_type="all_gather",
         fa_pad_between_seqs=False,
         load_balancing_strategy="NO_LOAD_BALANCE",
+        deterministic=_deterministic,
+        log_level=pytest_logging_level,
+    )
+
+
+# Configs of the use_p2p_fwd_a2a_bwd tests, kept out of the test_cp_with_fused_attention sweep.
+model_configs_p2p_fwd_a2a_bwd = {
+    "cp_1_6": ModelConfig(2, 4096, 16, 128, attn_mask_type="causal"),  # MHA
+    "cp_3_1": model_configs_fused_attn["cp_3_1"],  # MLA
+}
+
+p2p_fwd_a2a_bwd_supported = pytest.mark.skipif(
+    get_device_compute_capability() not in ((10, 0), (10, 3))
+    or not FlashAttentionUtils.v4_is_installed,
+    reason="use_p2p_fwd_a2a_bwd requires SM100 or SM103 and FlashAttention 4.",
+)
+
+
+@p2p_fwd_a2a_bwd_supported
+@pytest.mark.parametrize("dtype", ["bf16", "fp16"])
+@pytest.mark.parametrize("model", model_configs_p2p_fwd_a2a_bwd.keys())
+@pytest.mark.parametrize("cp_size", [2, 4, 8])
+def test_cp_with_fused_attention_p2p_fwd_a2a_bwd(cp_pool, cp_size, model, dtype):
+    """Check the A2A backward of ``use_p2p_fwd_a2a_bwd`` against attention without CP."""
+    pool = cp_pool(cp_size)
+    config = copy.deepcopy(model_configs_p2p_fwd_a2a_bwd[model])
+    config.context_parallel = True
+    config.cp_comm_type = "p2p"
+    available_backends, *_ = get_available_attention_backends(
+        config,
+        qkv_dtype={"bf16": torch.bfloat16, "fp16": torch.float16}[dtype],
+        qkv_layout="sbhd_sbhd_sbhd",
+        is_training=True,
+        deterministic=_deterministic,
+        cp_size=cp_size,
+    )
+    if not available_backends[1]:
+        pytest.skip("No attention backend available.")
+    _submit(
+        pool,
+        dtype=dtype,
+        model=model,
+        qkv_format="sbhd",
+        kernel_backend="FusedAttention",
+        cp_comm_type="p2p",
+        use_p2p_fwd_a2a_bwd=True,
+        deterministic=_deterministic,
+        log_level=pytest_logging_level,
+    )
+
+
+@pytest.mark.skipif(get_device_compute_capability() < (8, 0), reason="CP tests require sm80+.")
+@pytest.mark.parametrize("cp_size", [2, 4, 8])
+def test_cp_p2p_fwd_a2a_bwd_communicate(cp_pool, cp_size):
+    """Check that the A2A of ``use_p2p_fwd_a2a_bwd`` keeps every bit, with 64-bit offsets too."""
+    _submit(
+        cp_pool(cp_size), worker="run_p2p_fwd_a2a_bwd_communicate", log_level=pytest_logging_level
+    )
+
+
+@p2p_fwd_a2a_bwd_supported
+def test_cp_with_fused_attention_p2p_fwd_a2a_bwd_graph_replay(cp_pool):
+    """Check CUDA graph capture and replay on changed inputs with ``use_p2p_fwd_a2a_bwd``."""
+    _submit(
+        cp_pool(2),
+        worker="run_p2p_fwd_a2a_bwd_graph_replay",
+        deterministic=_deterministic,
+        log_level=pytest_logging_level,
+    )
+
+
+@p2p_fwd_a2a_bwd_supported
+@pytest.mark.parametrize("mode", ["gqa", "no_mask", "dropout", "cu_seqlens", "missing_fa4"])
+def test_cp_with_fused_attention_p2p_fwd_a2a_bwd_fallback(cp_pool, mode):
+    """Check that inputs the A2A backward does not support keep the P2P backward."""
+    _submit(
+        cp_pool(2),
+        worker="run_p2p_fwd_a2a_bwd_fallback",
+        mode=mode,
         deterministic=_deterministic,
         log_level=pytest_logging_level,
     )

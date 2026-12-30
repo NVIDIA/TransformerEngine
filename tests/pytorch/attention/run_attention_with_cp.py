@@ -8,9 +8,11 @@ import os
 import sys
 import time
 import logging
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
+from unittest import mock
 import torch
 import torch.distributed as dist
+from transformer_engine.pytorch.attention.dot_product_attention import backends, context_parallel
 from transformer_engine.pytorch.attention.dot_product_attention.context_parallel import (
     get_cu_seqlens_on_cp_rank,
     get_thd_partitioned_indices,
@@ -23,6 +25,7 @@ from transformer_engine.pytorch import DType
 from test_attention_with_cp import (
     model_configs_flash_attn,
     model_configs_fused_attn,
+    model_configs_p2p_fwd_a2a_bwd,
 )
 from transformer_engine.pytorch import (
     autocast,
@@ -39,6 +42,9 @@ from transformer_engine.common.recipe import (
     Format,
 )
 from utils import ModelConfig, compare_and_assert
+
+for _key, _config in model_configs_p2p_fwd_a2a_bwd.items():
+    model_configs_fused_attn.setdefault(_key, _config)
 
 # Keep benchmark-only workload aliases out of the core correctness suite.
 try:
@@ -367,6 +373,7 @@ def run_dpa_with_cp(
     softcap="0.0",
     benchmark="0",
     thd_seqlen_pattern="random",
+    use_p2p_fwd_a2a_bwd="False",
     log_level=logging.WARNING,
 ):
     """Test DotProductAttention module with context parallelism"""
@@ -379,6 +386,7 @@ def run_dpa_with_cp(
     if cp_bench_only and int(os.getenv("RANK", "0")) == 0:
         print("CP_BENCH_ONLY correctness_paths=skipped inputs=rank_local", flush=True)
     load_balancing_strategy = CPLoadBalancingStrategy[load_balancing_strategy]
+    use_p2p_fwd_a2a_bwd = use_p2p_fwd_a2a_bwd == "True"
     # When is_training is False, gradient outputs are None.
     is_training = is_training == "True"
     pad_between_seqs = None
@@ -770,6 +778,7 @@ def run_dpa_with_cp(
         torch.cuda.Stream(),
         cp_comm_type,
         load_balancing_strategy,
+        use_p2p_fwd_a2a_bwd=use_p2p_fwd_a2a_bwd,
     )
     if (
         is_training
@@ -787,7 +796,16 @@ def run_dpa_with_cp(
     if not cp_bench_only:
         # This pass is for correctness; benchmark-only mode enters warmup directly.
         max_logit_ = None
-        with fp8_context:
+        a2a_backward = (
+            mock.patch.object(
+                context_parallel,
+                "p2p_fwd_a2a_bwd_flash_attn_bwd",
+                wraps=context_parallel.p2p_fwd_a2a_bwd_flash_attn_bwd,
+            )
+            if use_p2p_fwd_a2a_bwd
+            else nullcontext()
+        )
+        with fp8_context, a2a_backward as a2a_backward_calls:
             # q, k, v, out in FP8; dout in F16
             out_ = core_attn(
                 q_,
@@ -810,6 +828,11 @@ def run_dpa_with_cp(
                     out_.backward(dout_fp8_)
                 else:
                     out_.backward(dout_)
+        if use_p2p_fwd_a2a_bwd:
+            # The comparison below covers the A2A backward only when this case selects it.
+            assert (
+                a2a_backward_calls.call_count == 1
+            ), f"Expected one A2A backward, got {a2a_backward_calls.call_count}."
         if is_training:
             dq_, dk_, dv_, dbias_ = (
                 q_.grad,
@@ -1198,6 +1221,216 @@ def run_dpa_with_cp(
             dist.destroy_process_group()
         except Exception:
             pass
+
+
+def _dual_chunk_swap_chunks(tensor, group):
+    """Select the two sequence chunks that DualChunkSwap assigns to this rank of ``group``."""
+    world_size, rank = dist.get_world_size(group), dist.get_rank(group)
+    chunks = tensor.chunk(2 * world_size, dim=0)
+    return torch.cat((chunks[rank], chunks[-1 - rank]), dim=0).contiguous()
+
+
+def _gather_bits(tensor, group):
+    """All-gather the raw bytes of ``tensor``, including dtypes that NCCL does not reduce."""
+    data = tensor.contiguous().view(torch.uint8)
+    pieces = [torch.empty_like(data) for _ in range(dist.get_world_size(group))]
+    dist.all_gather(pieces, data, group=group)
+    return [piece.view(tensor.dtype) for piece in pieces]
+
+
+def _gather_sequence(tensor, group, kv_shift=0):
+    """Assemble the whole sequence from the DualChunkSwap chunks of every rank of ``group`` and
+    keep the heads of this rank. With ``kv_shift=1``, each rank holds the chunks of the next rank.
+    """
+    world_size, rank = dist.get_world_size(group), dist.get_rank(group)
+    chunks = [None] * (2 * world_size)
+    for source, piece in enumerate(_gather_bits(tensor, group)):
+        owner = (source + kv_shift) % world_size
+        chunks[owner], chunks[-1 - owner] = piece.chunk(2, dim=0)
+    return torch.cat(chunks).chunk(world_size, dim=2)[rank].contiguous()
+
+
+def _p2p_fwd_a2a_bwd_case(batch, num_gqa_groups=16, attn_mask_type="causal", dropout_p=0.0):
+    """Return a DotProductAttention with ``use_p2p_fwd_a2a_bwd``, its inputs on this rank and the
+    gradient of its output. The CP group is the world group of the pool.
+    """
+    world_size = dist.get_world_size()
+    torch.manual_seed(2026)
+    full = [
+        torch.randn(1024, batch, heads, head_dim, device="cuda", dtype=torch.bfloat16)
+        for heads, head_dim in ((16, 192), (num_gqa_groups, 192), (num_gqa_groups, 128))
+    ]
+    inputs = [_dual_chunk_swap_chunks(t, _pool_cp_comm_group).requires_grad_() for t in full]
+    gradient = torch.randn(1024, batch, 16 * 128, device="cuda", dtype=torch.bfloat16)
+    module = DotProductAttention(
+        16,
+        (192, 128),
+        num_gqa_groups=num_gqa_groups,
+        attention_dropout=dropout_p,
+        qkv_format="sbhd",
+        attn_mask_type=attn_mask_type,
+    ).cuda()
+    module.set_context_parallel_group(
+        _pool_cp_comm_group,
+        list(range(world_size)),
+        torch.cuda.Stream(),
+        "p2p",
+        use_p2p_fwd_a2a_bwd=True,
+    )
+    return module, inputs, _dual_chunk_swap_chunks(gradient, _pool_cp_comm_group)
+
+
+def run_p2p_fwd_a2a_bwd_communicate(log_level=logging.WARNING):
+    """Check that the A2A of ``use_p2p_fwd_a2a_bwd`` moves every bit of each tensor to its place."""
+    logging.root.setLevel(log_level)
+    group = _pool_cp_comm_group
+    torch.manual_seed(78 + dist.get_rank(group))
+    for dtype in (torch.float16, torch.bfloat16):
+        for batch, head_dim in ((1, 128), (2, 192)):
+            # Random 16-bit patterns include NaN and infinity encodings; the inputs are strided.
+            tensors = [
+                torch.randint(
+                    -32768, 32767, (256, batch, 16, dim), device="cuda", dtype=torch.int16
+                )[::2].view(dtype)
+                for dim in (head_dim, head_dim, 128, 128, 128)
+            ]
+            lse_bits = torch.randint(
+                -(2**31), 2**31 - 1, (batch, 16, 256), device="cuda", dtype=torch.int32
+            )[..., ::2]
+            lse_bits[0, 0, :4] = torch.tensor(
+                [0, -(2**31), 0x7F800000, 0x7FC12345], device="cuda", dtype=torch.int32
+            )
+            with mock.patch.object(dist, "all_to_all_single", wraps=dist.all_to_all_single) as a2a:
+                gathered = context_parallel.p2p_fwd_a2a_bwd_communicate(
+                    tensors, group, True, softmax_lse=lse_bits.view(torch.float32)
+                )
+                # k and v hold the chunks of the next rank, as the P2P forward leaves them.
+                for value, tensor, kv_shift in zip(gathered[:5], tensors, (0, 1, 1, 0, 0)):
+                    expected = _gather_sequence(tensor.view(torch.int16), group, kv_shift)
+                    torch.testing.assert_close(value.view(torch.int16), expected, rtol=0, atol=0)
+                expected = _gather_sequence(lse_bits.permute(2, 0, 1).unsqueeze(-1), group)
+                torch.testing.assert_close(
+                    gathered[5].view(torch.int32),
+                    expected.squeeze(-1).permute(1, 2, 0),
+                    rtol=0,
+                    atol=0,
+                )
+                returned = context_parallel.p2p_fwd_a2a_bwd_communicate(gathered[:3], group, False)
+            for value, tensor in zip(returned, gathered[:3]):
+                expected = _dual_chunk_swap_chunks(torch.cat(_gather_bits(tensor, group), 2), group)
+                torch.testing.assert_close(
+                    value.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
+                )
+            # Each direction sends its tensors in one A2A, without padding.
+            assert [call.args[1].nbytes for call in a2a.call_args_list] == [
+                sum(t.nbytes for t in tensors) + lse_bits.nbytes,
+                sum(t.nbytes for t in gathered[:3]),
+            ]
+
+    # Offsets above INT_MAX need 64-bit indexing even when the exchanged tensors are small.
+    query = torch.empty_strided(
+        (4, 1, 16, 128), (2**30, 2048, 128, 1), device="cuda", dtype=torch.bfloat16
+    )
+    query.view(torch.int16).copy_(
+        torch.randint(-32768, 32767, query.shape, device="cuda", dtype=torch.int16)
+    )
+    query_bits = query.view(torch.int16).contiguous()
+    tensors = [query] + [torch.randn_like(query_bits, dtype=torch.bfloat16) for _ in range(4)]
+    lse = torch.randn(1, 16, 4, device="cuda", dtype=torch.float32)
+    gathered = context_parallel.p2p_fwd_a2a_bwd_communicate(tensors, group, True, softmax_lse=lse)
+    expected = _gather_sequence(query_bits, group)
+    torch.testing.assert_close(gathered[0].view(torch.int16), expected, rtol=0, atol=0)
+    # Return a dq view of the same allocation. The A2A reads every element of its inputs, so it
+    # reads the last sequence entry of this view, which starts beyond INT_MAX.
+    stride = (query.size(0) - 1) * query.stride(0) // gathered[0].size(0)
+    dq = query.as_strided(gathered[0].shape, (stride, *gathered[0].stride()[1:]))
+    assert (dq.size(0) - 1) * dq.stride(0) > 2**31 - 1
+    dq.view(torch.int16).copy_(expected)
+    returned = context_parallel.p2p_fwd_a2a_bwd_communicate(
+        (dq, gathered[1], gathered[2]), group, False
+    )
+    torch.testing.assert_close(returned[0].view(torch.int16), query_bits, rtol=0, atol=0)
+
+
+def _set_p2p_fwd_a2a_bwd_environment(deterministic):
+    """Select FusedAttention and the deterministic mode before building a module."""
+    os.environ["NVTE_FLASH_ATTN"] = "0"
+    os.environ["NVTE_FUSED_ATTN"] = "1"
+    os.environ["NVTE_ALLOW_NONDETERMINISTIC_ALGO"] = "0" if deterministic == "True" else "1"
+
+
+def run_p2p_fwd_a2a_bwd_graph_replay(deterministic="False", log_level=logging.WARNING):
+    """Capture forward and backward with ``use_p2p_fwd_a2a_bwd`` in a CUDA graph and replay it on
+    changed inputs.
+    """
+    logging.root.setLevel(log_level)
+    _set_p2p_fwd_a2a_bwd_environment(deterministic)
+    for batch in (1, 2):
+        module, inputs, gradient = _p2p_fwd_a2a_bwd_case(batch)
+        warmup = torch.cuda.Stream()
+        warmup.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(warmup):
+            for _ in range(3):
+                module(*inputs).backward(gradient)
+        torch.cuda.current_stream().wait_stream(warmup)
+        for tensor in inputs:
+            tensor.grad = None
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with mock.patch.object(
+            context_parallel,
+            "p2p_fwd_a2a_bwd_flash_attn_bwd",
+            wraps=context_parallel.p2p_fwd_a2a_bwd_flash_attn_bwd,
+        ) as a2a_backward, torch.cuda.graph(graph):
+            output = module(*inputs)
+            output.backward(gradient)
+        assert a2a_backward.call_count == 1
+        for factor in (0.9, 1.1):
+            with torch.no_grad():
+                for tensor in inputs:
+                    tensor.mul_(factor)
+                gradient.mul_(factor)
+            reference_inputs = [t.detach().clone().requires_grad_() for t in inputs]
+            reference = module(*reference_inputs)
+            reference.backward(gradient)
+            graph.replay()
+            torch.cuda.synchronize()
+            for actual, expected in zip(
+                (output, *(t.grad for t in inputs)),
+                (reference, *(t.grad for t in reference_inputs)),
+            ):
+                torch.testing.assert_close(actual, expected, atol=2.5e-2, rtol=2.5e-2)
+        graph.reset()
+
+
+def run_p2p_fwd_a2a_bwd_fallback(mode, deterministic="False", log_level=logging.WARNING):
+    """Run ``use_p2p_fwd_a2a_bwd`` on inputs that the A2A backward does not support, which must
+    keep the P2P backward.
+    """
+    logging.root.setLevel(log_level)
+    _set_p2p_fwd_a2a_bwd_environment(deterministic)
+    case_kwargs = {
+        "gqa": {"num_gqa_groups": 4},
+        "no_mask": {"attn_mask_type": "no_mask"},
+        "dropout": {"dropout_p": 0.1},
+    }
+    module, inputs, gradient = _p2p_fwd_a2a_bwd_case(1, **case_kwargs.get(mode, {}))
+    forward_kwargs = {}
+    if mode == "cu_seqlens":
+        cu_seqlens = torch.tensor([0, 1024], dtype=torch.int32, device="cuda")
+        forward_kwargs = {"cu_seqlens_q": cu_seqlens, "cu_seqlens_kv": cu_seqlens}
+    with ExitStack() as stack:
+        stack.enter_context(
+            mock.patch.object(
+                context_parallel,
+                "p2p_fwd_a2a_bwd_flash_attn_bwd",
+                side_effect=AssertionError(f"{mode} selected the A2A backward"),
+            )
+        )
+        if mode == "missing_fa4":
+            stack.enter_context(mock.patch.object(backends, "_flash_attn_bwd_v4", None))
+        module(*inputs, **forward_kwargs).backward(gradient)
+    assert all(torch.isfinite(t.grad).all() for t in inputs)
 
 
 def main(**kwargs):

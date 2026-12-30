@@ -920,6 +920,7 @@ class DotProductAttention(TransformerEngineBaseModule):
         self.cp_stream = cp_stream
         self.cp_comm_type = cp_comm_type
         self.load_balancing_strategy = CPLoadBalancingStrategy.DUAL_CHUNK_SWAP
+        self.use_p2p_fwd_a2a_bwd = False
 
         self.hidden_size_per_attention_head_k = (
             kv_channels if isinstance(kv_channels, int) else kv_channels[0]
@@ -1076,6 +1077,7 @@ class DotProductAttention(TransformerEngineBaseModule):
         cp_stream: torch.cuda.Stream,
         cp_comm_type: str = "p2p",
         load_balancing_strategy=CPLoadBalancingStrategy.DUAL_CHUNK_SWAP,
+        use_p2p_fwd_a2a_bwd: bool = False,
     ) -> None:
         """
         Set the context parallel attributes for the given
@@ -1107,16 +1109,38 @@ class DotProductAttention(TransformerEngineBaseModule):
                         p2p between sub-groups (e.g., via IBLink).
         load_balancing_strategy : CPLoadBalancingStrategy
                                   token partition strategy for context-parallel attention.
+        use_p2p_fwd_a2a_bwd : bool, default = False
+                             if set to ``True``, context-parallel FusedAttention keeps the P2P
+                             forward and runs the backward with A2A communication: one A2A gives
+                             each rank the whole sequence for ``1 / cp_size`` of the attention
+                             heads, FlashAttention 4 computes their gradients, and a second A2A
+                             returns the gradients to the sequence chunks of each rank. This is a
+                             separate path from ``cp_comm_type = "a2a"``, which uses A2A in both
+                             forward and backward. It requires ``cp_comm_type = "p2p"`` and raises
+                             ``ValueError`` otherwise. The A2A backward applies in training to
+                             causal self-attention in the ``"sbhd"`` format: FP16 or BF16 inputs, as
+                             many key/value heads as query heads, a CP size of 2, 4 or 8 that
+                             divides the number of heads, head dimensions (128, 128) or (192, 128),
+                             no dropout, bias, softcap, FP8 or ``return_max_logit``, and no custom
+                             ``cu_seqlens``, on SM100 or SM103 with FlashAttention 4 installed and
+                             outside ``torch.compile``. Other inputs use the P2P backward. Whether
+                             it is faster than the P2P backward depends on the sequence length and
+                             the CP size.
         """
         assert isinstance(load_balancing_strategy, CPLoadBalancingStrategy), (
             f"Expected {CPLoadBalancingStrategy.__name__}, "
             f"got {type(load_balancing_strategy).__name__}."
         )
+        if use_p2p_fwd_a2a_bwd and cp_comm_type != "p2p":
+            raise ValueError(
+                f"use_p2p_fwd_a2a_bwd requires cp_comm_type='p2p', got {cp_comm_type!r}."
+            )
         self.cp_group = cp_group
         self.cp_global_ranks = cp_global_ranks
         self.cp_stream = cp_stream
         self.cp_comm_type = cp_comm_type
         self.load_balancing_strategy = load_balancing_strategy
+        self.use_p2p_fwd_a2a_bwd = use_p2p_fwd_a2a_bwd
 
     def init_fp8_metadata(self, num_gemms: int = 1) -> None:
         """
@@ -3064,6 +3088,7 @@ class DotProductAttention(TransformerEngineBaseModule):
                         cp_stream=self.cp_stream,
                         cp_comm_type=self.cp_comm_type,
                         load_balancing_strategy=self.load_balancing_strategy,
+                        use_p2p_fwd_a2a_bwd=self.use_p2p_fwd_a2a_bwd,
                         fp8=self.fp8 and self.fp8_meta["recipe"].fp8_dpa,
                         fp8_meta=self.fp8_meta,
                         quantizers=self.quantizers,
@@ -3100,6 +3125,7 @@ class DotProductAttention(TransformerEngineBaseModule):
                         cp_stream=self.cp_stream,
                         cp_comm_type=self.cp_comm_type,
                         load_balancing_strategy=self.load_balancing_strategy,
+                        use_p2p_fwd_a2a_bwd=self.use_p2p_fwd_a2a_bwd,
                         fp8=self.fp8 and self.fp8_meta["recipe"].fp8_dpa,
                         fp8_meta=self.fp8_meta,
                         quantizers=self.quantizers,

@@ -12,8 +12,9 @@ NCCL, then enter a dispatch loop:
         read one JSON request line from stdin
         broadcast it to all ranks
     all ranks:
-        call run_dpa_with_cp(**kwargs) — the same work function the
-        per-case subprocess design uses, with NVTE_CP_POOL_PG=1 so the
+        call the requested function of run_attention_with_cp.py with the
+        request's kwargs, run_dpa_with_cp by default — the same work function
+        the per-case subprocess design uses, with NVTE_CP_POOL_PG=1 so the
         function reuses our PG instead of re-initing it
         torch.cuda.empty_cache() per case
     all ranks gather (ok, error_msg) to rank 0
@@ -21,7 +22,7 @@ NCCL, then enter a dispatch loop:
         write one JSON response line to stdout
 
 Protocol (line-delimited JSON over rank-0 stdio):
-    request : {"op": "run", "kwargs": {...}}
+    request : {"op": "run", "worker": "run_dpa_with_cp", "kwargs": {...}}
               {"op": "shutdown"}
     response: {"ok": true}
               {"ok": false, "error": "first failing rank's traceback"}
@@ -60,7 +61,7 @@ import torch.distributed as dist
 # Make sibling modules importable when launched directly.
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
-from run_attention_with_cp import run_dpa_with_cp
+import run_attention_with_cp
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager
 
 
@@ -139,7 +140,8 @@ def _run_one(req: dict, rank: int) -> tuple[bool, str]:
     ok = True
     err = ""
     try:
-        run_dpa_with_cp(**req.get("kwargs", {}))
+        worker = getattr(run_attention_with_cp, req.get("worker", "run_dpa_with_cp"))
+        worker(**req.get("kwargs", {}))
     except Exception:
         ok = False
         err = f"[Rank {rank}] {traceback.format_exc()}"
