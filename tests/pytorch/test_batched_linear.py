@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 
 import pytest
 import torch
@@ -483,3 +484,170 @@ def test_two_dim_input_mxfp8_inference() -> None:
         output = op(inp)
     assert tuple(output.shape) == (batch_size, out_features)
     assert_close(output, reference, **quantization_tols("mxfp8"))
+
+
+@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+@pytest.mark.parametrize("batch_dim", (0, -2))
+def test_phase_sharded_mxfp8_weight(batch_dim: int) -> None:
+    """MXFP8 primary weight needs only row-wise data in forward and column-wise data in backward."""
+    dtype = torch.bfloat16
+    device = torch.device("cuda")
+    batch_size, rows, in_features, out_features = 2, 64, 128, 96
+    input_shape = (
+        (batch_size, rows, in_features) if batch_dim == 0 else (rows, batch_size, in_features)
+    )
+    output_shape = (
+        (batch_size, rows, out_features) if batch_dim == 0 else (rows, batch_size, out_features)
+    )
+    torch.manual_seed(17)
+    inp_data = torch.rand(input_shape, dtype=dtype, device=device)
+    weight_data = torch.rand(batch_size, out_features, in_features, dtype=dtype, device=device)
+    bias_data = torch.rand(batch_size, out_features, dtype=dtype, device=device)
+    grad_output = torch.rand(output_shape, dtype=dtype, device=device)
+
+    recipe = make_recipe("mxfp8")
+    with te.quantized_model_init(enabled=True, recipe=recipe):
+        op = te_ops.BatchedLinear(
+            batch_size,
+            in_features,
+            out_features,
+            input_batch_dim=batch_dim,
+            dtype=dtype,
+            device=device,
+        )
+    with torch.no_grad():
+        op.weight.copy_(weight_data)
+        op.bias.copy_(bias_data)
+
+    # Full-plane baseline
+    inp_ref = inp_data.clone().requires_grad_(True)
+    with te.autocast(enabled=True, recipe=recipe):
+        out_ref = op(inp_ref)
+    out_ref.backward(grad_output)
+    dx_ref = inp_ref.grad.clone()
+    dw_ref = op.weight.grad.clone()
+    db_ref = op.bias.grad.clone()
+    op.zero_grad(set_to_none=True)
+
+    # Phase-sharded pass: row-wise only in forward, column-wise only in backward
+    saved_row = (op.weight._rowwise_data, op.weight._rowwise_scale_inv)
+    saved_col = (op.weight._columnwise_data, op.weight._columnwise_scale_inv)
+    op.weight._columnwise_data = None
+    op.weight._columnwise_scale_inv = None
+
+    inp = inp_data.clone().requires_grad_(True)
+    with te.autocast(enabled=True, recipe=recipe):
+        out = op(inp)
+
+    op.weight._rowwise_data = None
+    op.weight._rowwise_scale_inv = None
+    op.weight._columnwise_data, op.weight._columnwise_scale_inv = saved_col
+    out.backward(grad_output)
+
+    # Restore full weight planes for cleanliness
+    op.weight._rowwise_data, op.weight._rowwise_scale_inv = saved_row
+
+    torch.testing.assert_close(out, out_ref, rtol=0, atol=0)
+    torch.testing.assert_close(inp.grad, dx_ref, rtol=0, atol=0)
+    torch.testing.assert_close(op.weight.grad, dw_ref, rtol=0, atol=0)
+    torch.testing.assert_close(op.bias.grad, db_ref, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+def test_phase_sharded_mxfp8_weight_view_adapter() -> None:
+    """Backward reads the current module weight so per-call 3D views see backward planes."""
+
+    class _ViewAdapterBatchedLinear(te_ops.BatchedLinear):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.weight = torch.nn.Parameter(
+                self.weight.reshape(-1, self.in_features),
+                requires_grad=self.weight.requires_grad,
+            )
+
+        def _grouped_op(self):
+            operation = copy.copy(self)
+            operation._parameters = self._parameters.copy()
+            weight = self.weight.view(self.batch_size, self.out_features, self.in_features)
+            weight.requires_grad_(self.weight.requires_grad)
+            operation._parameters["weight"] = weight
+            return operation
+
+        def op_forward(self, ctx, input_, **kwargs):
+            return te_ops.BatchedLinear.op_forward(self._grouped_op(), ctx, input_, **kwargs)
+
+        def op_backward(self, ctx, grad_output):
+            grad_input, grad_params = te_ops.BatchedLinear.op_backward(
+                self._grouped_op(), ctx, grad_output
+            )
+            grad_weight = list(grad_params)[0]
+            if grad_weight is not None:
+                grad_weight = grad_weight.reshape(self.weight.shape)
+            return grad_input, [grad_weight]
+
+    dtype = torch.bfloat16
+    device = torch.device("cuda")
+    batch_size, rows, in_features, out_features = 2, 64, 128, 96
+    torch.manual_seed(23)
+    inp_data = torch.rand(rows, batch_size, in_features, dtype=dtype, device=device)
+    weight_data = torch.rand(batch_size * out_features, in_features, dtype=dtype, device=device)
+    grad_output = torch.rand(rows, batch_size, out_features, dtype=dtype, device=device)
+
+    recipe = make_recipe("mxfp8")
+    with te.quantized_model_init(enabled=True, recipe=recipe):
+        op = _ViewAdapterBatchedLinear(
+            batch_size,
+            in_features,
+            out_features,
+            input_batch_dim=-2,
+            bias=False,
+            dtype=dtype,
+            device=device,
+        )
+    with torch.no_grad():
+        op.weight.copy_(weight_data)
+
+    inp_ref = inp_data.clone().requires_grad_(True)
+    with te.autocast(enabled=True, recipe=recipe):
+        out_ref = op(inp_ref)
+    out_ref.backward(grad_output)
+    dx_ref = inp_ref.grad.clone()
+    dw_ref = op.weight.grad.clone()
+    op.zero_grad(set_to_none=True)
+
+    saved_col = (op.weight._columnwise_data, op.weight._columnwise_scale_inv)
+    op.weight._columnwise_data = None
+    op.weight._columnwise_scale_inv = None
+
+    inp = inp_data.clone().requires_grad_(True)
+    with te.autocast(enabled=True, recipe=recipe):
+        out = op(inp)
+
+    op.weight._rowwise_data = None
+    op.weight._rowwise_scale_inv = None
+    op.weight._columnwise_data, op.weight._columnwise_scale_inv = saved_col
+    out.backward(grad_output)
+
+    torch.testing.assert_close(out, out_ref, rtol=0, atol=0)
+    torch.testing.assert_close(inp.grad, dx_ref, rtol=0, atol=0)
+    torch.testing.assert_close(op.weight.grad, dw_ref, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+def test_phase_sharded_mxfp8_weight_missing_columnwise_in_backward() -> None:
+    """Missing column-wise data is reported in backward rather than rejecting forward."""
+    dtype = torch.bfloat16
+    device = torch.device("cuda")
+    recipe = make_recipe("mxfp8")
+    with te.quantized_model_init(enabled=True, recipe=recipe):
+        op = te_ops.BatchedLinear(2, 64, 64, bias=False, dtype=dtype, device=device)
+
+    op.weight._columnwise_data = None
+    op.weight._columnwise_scale_inv = None
+    inp = torch.rand(2, 64, 64, dtype=dtype, device=device, requires_grad=True)
+    grad_output = torch.rand(2, 64, 64, dtype=dtype, device=device)
+
+    with te.autocast(enabled=True, recipe=recipe):
+        output = op(inp)
+    with pytest.raises(RuntimeError, match="missing column-wise data required for backward"):
+        output.backward(grad_output)
