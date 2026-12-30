@@ -17,6 +17,7 @@ from ..utils import (
     get_cached_ones_tensor,
     get_device_compute_capability,
     get_sm_count,
+    is_non_tn_fp8_gemm_supported,
     _empty_tensor,
 )
 
@@ -130,6 +131,53 @@ _NATIVE_GEMM_INPUT_STORAGES = (
 )
 
 
+def _dense_float8_gemm_operand(
+    tensor: Float8TensorStorage,
+    usage: Literal["rowwise", "columnwise"],
+) -> Float8TensorStorage:
+    """Keep strided FP8 buffers of a GEMM operand away from cuBLAS.
+
+    cuBLAS reads FP8 data as dense row-major from its data pointer, but a
+    slice of a Float8Tensor keeps views of its parent's buffers: a column
+    slice's data and a row slice's transpose are strided. Raise if the GEMM
+    reads a strided buffer, and leave out a strided buffer it does not read.
+
+    """
+    data = tensor._data
+    transpose = None if tensor._transpose_invalid else tensor._transpose
+    data_is_dense = data is None or data.is_contiguous()
+    transpose_is_dense = transpose is None or transpose.is_contiguous()
+    if data_is_dense and transpose_is_dense:
+        return tensor
+
+    if is_non_tn_fp8_gemm_supported():
+        # Any FP8 layout: cuBLAS reads the data, or the transpose if there is no data
+        reads_strided = (data is None or not data_is_dense) and (
+            transpose is None or not transpose_is_dense
+        )
+    elif usage == "rowwise":
+        # TN-only FP8 GEMM: row-wise usage reads the data
+        reads_strided = not data_is_dense
+    else:
+        # TN-only FP8 GEMM: column-wise usage reads the transpose
+        reads_strided = not transpose_is_dense
+    if reads_strided:
+        raise RuntimeError(
+            f"GEMM needs the {usage} FP8 data of a tensor of shape {tuple(tensor.size())}, "
+            "but that data is not contiguous, as in a slice of a Float8Tensor. cuBLAS "
+            "reads it as dense from its data pointer, so call .contiguous() on the tensor "
+            "first."
+        )
+    return Float8TensorStorage(
+        data=data if data_is_dense else None,
+        data_transpose=transpose if transpose_is_dense else None,
+        fp8_scale_inv=tensor._scale_inv,
+        fp8_dtype=tensor._fp8_dtype,
+        fake_dtype=tensor._dtype,
+        quantizer=tensor._quantizer,
+    )
+
+
 def _unwrap_tensor(
     tensor: Union[torch.Tensor, QuantizedTensorStorage],
     usage: Literal["rowwise", "columnwise"],
@@ -167,6 +215,10 @@ def _unwrap_tensor(
     # Preserve custom tensors for custom_gemm dispatch.
     if is_custom(tensor):
         return tensor
+
+    # Per-tensor FP8 slices can hold strided views of their parent's buffers
+    if isinstance(tensor, Float8TensorStorage):
+        return _dense_float8_gemm_operand(tensor, usage)
 
     # Quantized tensor formats with native GEMM support
     if isinstance(tensor, _NATIVE_GEMM_INPUT_STORAGES):
