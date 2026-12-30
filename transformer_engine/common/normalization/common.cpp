@@ -39,6 +39,28 @@ Compute always in FP32
 namespace transformer_engine {
 namespace normalization {
 
+namespace {
+
+bool disable_cooperative_norm_plan(NVTE_Norm_Backend backend, NVTE_Norm_Stage stage,
+                                   NVTEScalingMode mode, bool training) {
+  static const bool requested = getenv<bool>("NVTE_CUDNN_MXFP8_NORM_DISABLE_COOPERATIVE", false);
+  if (backend != NVTE_Norm_Backend::Cudnn || stage != NVTE_Norm_Stage::Forward ||
+      !is_mxfp8_scaling(mode) || !training || !requested) {
+    return false;
+  }
+
+  // The FE opt-out requires both supported headers and runtime.
+#if CUDNN_FRONTEND_VERSION >= 13600 && CUDNN_VERSION >= 93100
+  if (cudnnGetVersion() >= 93100) return true;
+#endif
+  NVTE_ERROR(
+      "NVTE_CUDNN_MXFP8_NORM_DISABLE_COOPERATIVE=1 requires cuDNN Frontend >= 1.36 "
+      "and cuDNN headers/runtime >= 9.31. Cooperative-launch protection is unavailable.");
+  return false;
+}
+
+}  // namespace
+
 cudnn_frontend::NormFwdPhase_t get_cudnn_forward_phase(const bool training) {
   return training ? cudnn_frontend::NormFwdPhase_t::TRAINING
                   : cudnn_frontend::NormFwdPhase_t::INFERENCE;
@@ -205,7 +227,8 @@ CudnnNormalizationPlan::CudnnNormalizationPlan(NVTE_Norm_Type NormType, NVTE_Nor
                                                const size_t batch_size, const size_t hidden_size,
                                                const size_t sm_count,
                                                const bool zero_centered_gamma,
-                                               const NVTEScalingMode mode, bool training)
+                                               const NVTEScalingMode mode, bool training,
+                                               const bool disable_cooperative)
     : _fp8_out(is_fp8_dtype(otype)),
       _zero_centered(zero_centered_gamma),
       _training(training),
@@ -240,6 +263,11 @@ CudnnNormalizationPlan::CudnnNormalizationPlan(NVTE_Norm_Type NormType, NVTE_Nor
       .set_compute_data_type(get_cudnn_fe_dtype(ctype));
 
   _graph.set_sm_count(sm_count);
+#if CUDNN_FRONTEND_VERSION >= 13600
+  _graph.set_disable_cooperative(disable_cooperative);
+#else
+  NVTE_CHECK(!disable_cooperative, "Cooperative norm opt-out requires cuDNN Frontend >= 1.36");
+#endif
 
   const auto batch_dim = static_cast<int32_t>(batch_size);
   const auto hidden_dim = static_cast<int32_t>(hidden_size);
@@ -525,9 +553,12 @@ NormalizationPlanBase* NormalizationPlanRegistry::getNormalizationPlan(
     const NVTEScalingMode mode, const bool training, const bool gamma_in_weight_dtype) {
   const DType ctype = DType::kFloat32;
   bool is_tuned = is_aligned && (batch_size % 4 == 0);
-  auto key =
+  const bool disable_cooperative =
+      disable_cooperative_norm_plan(NormBackend, NormStage, mode, training);
+  auto kernel_key =
       get_key(NormBackend, NormType, NormStage, wtype, itype, otype, ctype, batch_size, hidden_size,
               zero_centered_gamma, is_tuned, mode, training, gamma_in_weight_dtype);
+  auto key = std::make_tuple(kernel_key, sm_count, disable_cooperative);
 
   // Plans retain device-specific cuDNN handles and kernel launch parameters.
   auto& normalizationPlanMap = normalizationPlanMaps[cuda::current_device()];
@@ -538,9 +569,9 @@ NormalizationPlanBase* NormalizationPlanRegistry::getNormalizationPlan(
 
   std::unique_ptr<NormalizationPlanBase> plan;
   if (NormBackend == NVTE_Norm_Backend::Cudnn) {
-    plan = std::make_unique<CudnnNormalizationPlan>(NormType, NormStage, wtype, itype, otype, ctype,
-                                                    batch_size, hidden_size, sm_count,
-                                                    zero_centered_gamma, mode, training);
+    plan = std::make_unique<CudnnNormalizationPlan>(
+        NormType, NormStage, wtype, itype, otype, ctype, batch_size, hidden_size, sm_count,
+        zero_centered_gamma, mode, training, disable_cooperative);
   } else if (NormStage == NVTE_Norm_Stage::Forward) {
     plan = std::make_unique<TeNormalizationPlan<ForwardKernelParams>>(
         NormType, NormStage, wtype, itype, otype, ctype, batch_size, hidden_size, sm_count,
