@@ -458,6 +458,7 @@ class GroupedTensor(GroupedTensorStorage, torch.Tensor):
                 data=tensor.reshape(-1),
             )
         storage = tensor.copy()
+        storage.quantized_tensors = tensor.quantized_tensors
         super(GroupedTensor, type(self)).data.__set__(self, tensor)
         self.__dict__.update(vars(storage))
 

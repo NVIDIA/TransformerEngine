@@ -3550,13 +3550,16 @@ def _bf16_packed_weight(fc_op: GroupedLinear, num_groups: int) -> torch.Tensor:
     return data.view(num_groups, fc_op.out_features, fc_op.in_features)
 
 
-def _bf16_materialize_distributed(
+def _bf16_materialize_weights(
     fc_op: GroupedLinear, *, for_backward: bool
 ) -> Optional[list[torch.Tensor]]:
-    """Gathered full weights of a distributed weight group, or ``None`` for plain weights.
+    """BF16 per-expert weights for the GEMMs to read, or ``None`` to read the parameters.
 
-    As in the block-scaled op, the leader ``weight0`` gathers the group for each GEMM,
-    ``_compute_grad_params`` handles the wgrad side, and packed weights are rejected.
+    A distributed weight group is gathered by its leader ``weight0`` for each GEMM, as in
+    the block-scaled op; ``_compute_grad_params`` handles the wgrad side, and packed
+    distributed weights are rejected. Quantized per-expert weights (e.g. NVFP4 or MXFP8
+    primary weights run outside their recipe, as in a BF16 evaluation) have no BF16
+    storage for the pointer table, so they are dequantized.
     """
     if fc_op.single_grouped_weight:
         if is_distributed_weight(fc_op.weight):
@@ -3567,7 +3570,10 @@ def _bf16_materialize_distributed(
         return None
     leader = fc_op._parameters["weight0"]
     if not is_distributed_weight(leader):
-        return None
+        weights = _bf16_per_expert_weights(fc_op, fc_op.num_groups)
+        if not any(is_quantized_tensor(w) for w in weights):
+            return None
+        return [maybe_dequantize(w, torch.bfloat16) for w in weights]
     materialize = (
         materialize_weight_for_backward if for_backward else materialize_weight_for_forward
     )
@@ -3593,7 +3599,7 @@ def _bf16_weight_ptrs(
     """Device table of per-expert weight pointers, cached until a weight is reallocated.
 
     The cache avoids a per-call upload and keeps the table's address stable for CUDA
-    graphs. Gathered distributed weights (``materialized``) are new each call, so their
+    graphs. Gathered or dequantized weights (``materialized``) are new each call, so their
     table is not cached.
     """
     if materialized is not None:
@@ -4034,7 +4040,7 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
         alpha_tensor = get_cached_ones_tensor(num_groups, torch.float32, device)
         current_stream = torch.cuda.current_stream(device.index).cuda_stream
         fc1_x = maybe_dequantize(input_, dtype).contiguous()
-        fc1_weights = _bf16_materialize_distributed(fc1_op, for_backward=False)
+        fc1_weights = _bf16_materialize_weights(fc1_op, for_backward=False)
 
         # An empty batch (e.g. an expert-parallel rank that received no tokens) skips the
         # kernels, whose canonical layouts reject M = 0. Distributed weights are still
@@ -4075,7 +4081,7 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
 
         # FC2 GEMM. A distributed FC2 is gathered after the FC1 launch, as in the
         # block-scaled op.
-        fc2_weights = _bf16_materialize_distributed(fc2_op, for_backward=False)
+        fc2_weights = _bf16_materialize_weights(fc2_op, for_backward=False)
         fc2_out = validate_or_alloc_output(
             output_buffer, in_shape[:-1] + [fc2_weight_shape[0]], dtype, device
         )
@@ -4226,7 +4232,7 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
                 fc2_bias_grads = [fc2_dbias_packed[idx] for idx in range(num_groups)]
 
         # FC2 dgrad + dGLU: FC1 grad output, dprob, and optional FC1 dbias.
-        fc2_weights = _bf16_materialize_distributed(fc2_op, for_backward=True)
+        fc2_weights = _bf16_materialize_weights(fc2_op, for_backward=True)
         if empty_batch:
             fc1_dy = fc2_dy.new_empty((0, fc1_weight_shape[0]))
             grad_scales = None
@@ -4315,7 +4321,7 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
         if fc1_ctx.input_requires_grad:
             in_shape = out_shape[:-1] + [fc1_weight_shape[1]]
             grad_input = validate_or_alloc_output(grad_input_buffer, in_shape, dtype, device)
-            fc1_weights = _bf16_materialize_distributed(fc1_op, for_backward=True)
+            fc1_weights = _bf16_materialize_weights(fc1_op, for_backward=True)
             if not empty_batch:
                 self.grouped_gemm_kernel()(
                     a_tensor=fc1_dy,

@@ -69,6 +69,10 @@ def test_grouped_parameter_device_conversion(swap):
             expected[name] = parameter.rowwise_data.to(dtype=torch.bfloat16)
             parameter.quantized_tensors = parameter.split_into_quantized_tensors()
         probes = {name: parameter.probe_attr for name, parameter in originals.items()}
+        members = {name: parameter.quantized_tensors for name, parameter in originals.items()}
+        module.cpu()
+        for name, parameter in module.named_parameters():
+            assert parameter.quantized_tensors is members[name]
         module.to(device="cuda", dtype=torch.bfloat16)
         for name, parameter in module.named_parameters():
             assert parameter is originals[name]
@@ -108,6 +112,12 @@ def test_quantized_grouped_tensor_device_conversion():
     )
     source = torch.randn(256, 128, dtype=torch.bfloat16, device="cuda")
     grouped = tex.group_quantize(source, quantizer, 2, None)
+    grouped.quantized_tensors = grouped.split_into_quantized_tensors()
+    parameter = torch.nn.Parameter(grouped.cpu())
+    parameter.data = grouped
+    assert parameter.quantized_tensors is grouped.quantized_tensors
+    assert parameter.rowwise_data is grouped.rowwise_data
+    assert parameter.scale_inv is grouped.scale_inv
     expected = {}
     for name in (
         "rowwise_data",
@@ -144,8 +154,10 @@ def test_grouped_parameter_data_assignment():
             data=original.reshape(-1),
         )
     )
+    parameter.quantized_tensors = parameter.split_into_quantized_tensors()
     replacement = torch.randn_like(original, device="cuda")
     parameter.data = replacement
+    assert parameter.quantized_tensors is None
     assert parameter.device == parameter.rowwise_data.device == replacement.device
     assert parameter.rowwise_data.data_ptr() == replacement.data_ptr()
     torch.testing.assert_close(torch.stack(parameter.split_into_quantized_tensors()), replacement)
