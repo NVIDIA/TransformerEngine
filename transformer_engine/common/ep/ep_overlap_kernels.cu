@@ -31,29 +31,18 @@ __device__ void apply_fills(const WorkspaceInit& init) {
   }
 }
 
-// Block 0 only: the total of the expert layout, then the requant offsets scaled from it.
-__device__ void finish_expert_layout(const WorkspaceInit& init) {
-  const int tid = threadIdx.x;
-  const int64_t num_experts = init.num_experts;
-  // TODO(phuonguyen): drop padded_counts + requant_offsets once NCCL EP outputs the final
-  // post-drop num total recv tokens, and read the row ends straight from NCCL EP.
-  if (init.padded_counts != nullptr && tid == 0) {
-    init.expert_offsets[num_experts] =
-        init.expert_offsets[num_experts - 1] + init.padded_counts[num_experts - 1];
-  }
-  if (init.requant_offsets != nullptr) {
-    __syncthreads();
-    for (int64_t e = tid; e <= num_experts; e += kThreads) {
-      init.requant_offsets[e] = init.expert_offsets[e] * init.requant_cols;
-    }
+// Block 0 only: the requant offsets scaled from the expert layout.
+// TODO(phuonguyen): drop requant_offsets and scale the row ends in the GEMM instead.
+__device__ void write_requant_offsets(const WorkspaceInit& init) {
+  for (int64_t e = threadIdx.x; e <= init.num_experts; e += kThreads) {
+    init.requant_offsets[e] = init.expert_offsets[e] * init.requant_cols;
   }
 }
 
-// A fill never covers a word the expert layout writes, so the two need no ordering.
 __global__ void init_workspace_kernel(WorkspaceInit init) {
   apply_fills(init);
-  if (blockIdx.x == 0 && init.expert_offsets != nullptr) {
-    finish_expert_layout(init);
+  if (blockIdx.x == 0 && init.requant_offsets != nullptr) {
+    write_requant_offsets(init);
   }
 }
 

@@ -194,12 +194,9 @@ DLTensorWrapper at_rows(DLTensorWrapper operand, size_t rows, size_t crows) {
 }
 
 // Whether the forward dispatch counts the routing and writes the expert layout itself. Eager and
-// scan modes have the prepare write it, as do drops, which make the dispatch report the pre-drop
-// row total.
-// TODO(Phuong): drop the overflow check once NCCL EP writes the post-drop total to
-// offsets[num_experts].
+// scan modes have the prepare write it.
 bool dispatch_writes_layout(const EpGemmContext& ctx) {
-  return !ctx.eager && !ctx.backend.scan_metadata() && !ctx.group.drop_on_overflow;
+  return !ctx.eager && !ctx.backend.scan_metadata();
 }
 
 // The forward combine_gemm GEMM of [rows, k] inputs and n output columns.
@@ -743,8 +740,8 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
   GemmScratch scratch =
       claim_scratch(ws_base, ws_bytes, layout.total_bytes, scratch_spec, expert_token_offsets_t);
   scratch.init_tile_flags(layout, crows / ctx.alignment());
-  // NCCL EP writes the expert starts, expert_offsets[0, num_experts), and the padded counts.
-  TensorWrapper expert_starts(scratch.expert_offsets, std::vector<size_t>{num_experts},
+  // NCCL EP writes the padded counts and the expert starts, ending in the post-drop row total.
+  TensorWrapper expert_starts(scratch.expert_offsets, std::vector<size_t>{num_experts + 1},
                               DType::kInt64);
 
   // The dispatch publishes one flag per slot of rows; the GEMM behind it consumes ready tiles.
@@ -755,15 +752,12 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
   NVTECommWindow no_window{};
   if (device_layout) {
     // Flags, scheduler state and unset layout entries, before the dispatch that sets them. The
-    // fused dispatch writes the starts and the padded counts in one scan, and the num total recv
-    // tokens after them, final as it does not run with drops.
+    // fused dispatch writes the starts, the padded counts and the row total in one scan.
     scratch.unset_expert_offsets();
     ep::init_workspace(scratch.init, stream);
-    TensorWrapper total(scratch.expert_offsets + num_experts, std::vector<size_t>{1},
-                        DType::kInt64);
     ctx.backend.prepare_and_dispatch(handle_mem, topk_idx, tokens, tokens_win, topk_weights,
                                      no_window, recv_tokens, no_window, recv_topk_weights,
-                                     no_window, recv_tokens_per_expert, total.data(),
+                                     no_window, recv_tokens_per_expert, total_recv_tokens,
                                      expert_starts.data(), &dispatch_signal, ctx.layer_cfg, stream);
   } else {
     // Capacity mode runs the routing prepare; eager mode ran nvte_ep_prepare already.
@@ -771,9 +765,7 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
       ctx.backend.prepare(handle_mem, topk_idx, recv_tokens_per_expert, total_recv_tokens,
                           expert_starts.data(), ctx.layer_cfg, stream);
     }
-    // Flags, scheduler state and the final post-drop num total recv tokens, from NCCL EP's
-    // post-drop starts and counts, before the dispatch that sets the flags.
-    scratch.init.padded_counts = static_cast<const int64_t*>(recv_tokens_per_expert_t.data.dptr);
+    // Flags and scheduler state, before the dispatch that sets the flags.
     ep::init_workspace(scratch.init, stream);
     ctx.backend.dispatch(handle_mem, topk_idx, tokens, tokens_win, topk_weights, no_window,
                          recv_tokens, no_window, recv_topk_weights, no_window, &dispatch_signal,
@@ -803,13 +795,6 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
     for (const tvm::ffi::Function& gemm : gemms) {
       gemm(&a, &b, &c, &d, &row_ends, &alpha, &prob, &ws, static_cast<void*>(stream));
     }
-  }
-  // The layout the dispatch wrote ends in the recv total; no row drops in this mode. It follows
-  // the GEMM launches so that it does not sit between the dispatch and its programmatic dependent.
-  if (device_layout && total_recv_tokens != nullptr) {
-    NVTE_CHECK_CUDA(cudaMemcpyAsync(total_recv_tokens_t->data.dptr,
-                                    scratch.expert_offsets + num_experts, sizeof(int64_t),
-                                    cudaMemcpyDefault, stream));
   }
 }
 

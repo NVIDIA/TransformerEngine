@@ -391,21 +391,23 @@ TYPED_TEST(EPDispatchTest, PrepareAndDispatch) {
   NVTE_CHECK_CUDA(cudaStreamDestroy(stream));
 }
 
-// nvte_ep_prepare writes the padded start row of each local expert to expert_offsets.
+// nvte_ep_prepare writes the padded expert starts, and the padded total given one extra element.
 TYPED_TEST(EPDispatchTest, PrepareExpertOffsets) {
   using Tok = TypeParam;
   EP_PULL_FIXTURE();
-  for (const size_t alignment : {size_t{0}, size_t{16}}) {
+  for (int variant = 0; variant < 4; ++variant) {
+    const size_t alignment = (variant & 1) ? 16 : 0;
+    const bool has_total = (variant & 2) != 0;  // one extra element for the total
+    const size_t num_offsets = num_local_experts_ + (has_total ? 1 : 0);
     EPBuffers<Tok> buf;
     buf.alloc(num_tokens_, top_k_, hidden_dim_, num_local_experts_,
               ep_size_, max_tokens_per_rank_, alignment);
     this->template upload_inputs<Tok>(buf);
     EPTensors<Tok> t(buf, num_tokens_, top_k_, hidden_dim_, num_local_experts_);
     DevBuf<int32_t> d_offsets;
-    d_offsets.alloc(num_local_experts_);
+    d_offsets.alloc(num_offsets);
     NVTE_CHECK_CUDA(cudaMemset(d_offsets.get(), 0xFF, d_offsets.bytes()));  // -1: unwritten
-    TensorWrapper offsets(d_offsets.get(), std::vector<size_t>{(size_t)num_local_experts_},
-                          DType::kInt32);
+    TensorWrapper offsets(d_offsets.get(), std::vector<size_t>{num_offsets}, DType::kInt32);
 
     cudaStream_t stream;
     NVTE_CHECK_CUDA(cudaStreamCreate(&stream));
@@ -414,7 +416,7 @@ TYPED_TEST(EPDispatchTest, PrepareExpertOffsets) {
                                     &t.layer_cfg_, stream));
     NVTE_CHECK_CUDA(cudaStreamSynchronize(stream));
 
-    std::vector<int32_t> counts(num_local_experts_), starts(num_local_experts_);
+    std::vector<int32_t> counts(num_local_experts_), starts(num_offsets);
     NVTE_CHECK_CUDA(cudaMemcpy(counts.data(), buf.recv_tokens_per_expert.get(),
                                counts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
     NVTE_CHECK_CUDA(cudaMemcpy(starts.data(), d_offsets.get(), starts.size() * sizeof(int32_t),
@@ -426,9 +428,13 @@ TYPED_TEST(EPDispatchTest, PrepareExpertOffsets) {
       expected_start += align > 1 ? (counts[e] + align - 1) / align * align : counts[e];
     }
     ASSERT_LE(expected_start, static_cast<int>(buf.recv_capacity));
+    if (has_total) {
+      EXPECT_EQ(starts[num_local_experts_], expected_start)
+          << "alignment " << alignment << ", total";
+    }
     NVTE_CHECK_CUDA(cudaStreamDestroy(stream));
   }
-  if (g_process_id == 0) printf("  PrepareExpertOffsets: passed (starts follow the counts)\n");
+  if (g_process_id == 0) printf("  PrepareExpertOffsets: passed (starts, total follow counts)\n");
 }
 
 // =============================================================================

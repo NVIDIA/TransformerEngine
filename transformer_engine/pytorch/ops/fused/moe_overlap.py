@@ -163,8 +163,9 @@ class FusedMoE(FusedOperation):
         device = buffer.device
         hidden = buffer.hidden_dim
         tokens_per_expert = buffer.tokens_per_expert
-        # Expert layout the GEMMs read: expert 0's start (0), then each expert's padded row end. One
-        # element of front padding keeps the row ends (expert_token_offsets[1:]) 16-byte aligned.
+        # Expert layout the GEMMs read: expert 0's start (0), then each expert's padded row end, the
+        # last being the padded recv total. One element of front padding keeps the row ends
+        # (expert_token_offsets[1:]) 16-byte aligned.
         expert_token_offsets = torch.empty(
             buffer.num_local_experts + 2, dtype=torch.int64, device=device
         )[1:]
@@ -179,7 +180,7 @@ class FusedMoE(FusedOperation):
             # dispatch call waits for the recv total.
             tex.ep_prepare(
                 buffer.handle_mem, topk_idx, tokens_per_expert, buffer.top_k, buffer.alignment,
-                buffer.total_recv_tokens, expert_token_offsets[:-1],
+                buffer.total_recv_tokens, expert_token_offsets,
             )  # fmt: skip
             counts_ready = torch.cuda.Event()
             counts_ready.record()

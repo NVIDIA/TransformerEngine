@@ -167,9 +167,13 @@ size_t nvte_ep_handle_mem_size(const NVTEEpLayerConfig* layer_cfg);
  *  \param[in]     topk_idx                   [T, top_k] int64 routing indices.
  *  \param[out]    recv_tokens_per_expert     [num_local_experts] int32/int64 counts.
  *  \param[out]    total_recv_tokens_per_rank Optional [1] int32/int64 scalar: padded
- *                                            recv-slot total for this rank. May be null.
- *  \param[out]    expert_offsets             Optional [num_local_experts] int32/int64 padded
- *                                            start row of each expert. May be null.
+ *                                            recv-slot total for this rank before any overflow
+ *                                            drop. May be null.
+ *  \param[out]    expert_offsets             Optional [num_local_experts] or
+ *                                            [num_local_experts + 1] int32/int64 padded start
+ *                                            row of each expert; the extra last element is the
+ *                                            padded recv total after any overflow drop. May be
+ *                                            null.
  *  \param[in]     layer_cfg                  Per-call layer configuration (struct_size set).
  *  \param[in]     stream                     CUDA stream.
  *

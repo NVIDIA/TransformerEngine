@@ -479,12 +479,15 @@ void ep_prepare(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens_pe
   auto total_recv_tokens_te = makeTransformerEngineTensor(
       total_recv_tokens.data_ptr(), Shape{static_cast<size_t>(total_recv_tokens.numel())},
       count_dtype);
-  // [num_local_experts] padded start row of each expert, for the overlapped GEMMs' layout.
+  // [num_local_experts] or [num_local_experts + 1] padded start rows for the overlapped GEMMs;
+  // the extra last element is the post-drop recv total.
   TensorWrapper expert_offsets_te;
   if (expert_offsets.has_value()) {
     NVTE_CHECK(expert_offsets->scalar_type() == tokens_per_expert.scalar_type() &&
-                   expert_offsets->numel() == tokens_per_expert.numel(),
-               "expert_offsets must have the dtype and size of tokens_per_expert");
+                   (expert_offsets->numel() == tokens_per_expert.numel() ||
+                    expert_offsets->numel() == tokens_per_expert.numel() + 1),
+               "expert_offsets must have the dtype of tokens_per_expert and num_local_experts or "
+               "num_local_experts + 1 elements");
     check_dense_cuda(*expert_offsets, "expert_offsets");
     expert_offsets_te = makeTransformerEngineTensor(
         expert_offsets->data_ptr(), Shape{static_cast<size_t>(expert_offsets->numel())},
@@ -1009,7 +1012,7 @@ py::tuple ep_mxfp8_weight_operands(const py::object& weight, const py::object& q
 // [experts, out_features, in_features]. The call allocates and returns the recv tokens, recv
 // routing weights, GEMM output and activation output: with recv_rows of rows, or, when it is
 // omitted (eager), sized to the receive total aligned per expert. Eager reads the total
-// that the caller's ep_prepare (with the expert starts into expert_token_offsets) wrote into
+// that the caller's ep_prepare (with the expert layout into expert_token_offsets) wrote into
 // total_recv_tokens, pinned host memory, once counts_ready, an event recorded after it, completes.
 // The recv tokens and the activation output are MXFP8 tensors of the given quantizers, or BF16
 // when those are None. With transport_quantizer, BF16 tokens are quantized here (transport_input).
@@ -1051,7 +1054,7 @@ py::tuple ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::o
   const int64_t ffn = weight_shape.data[1] / 2;
   int64_t rows = recv_rows.value_or(0);
   if (!eager) {
-    // Capacity mode: the dispatch copies the recv total into it, from the host or the device.
+    // Capacity mode: the dispatch writes the pre-drop recv total into it, pinned or on device.
     NVTE_CHECK(total_recv_tokens.is_pinned() ||
                    (total_recv_tokens.is_cuda() &&
                     total_recv_tokens.device().index() == c10::cuda::current_device()),

@@ -66,7 +66,8 @@ class EPBackend {
 
   // Prepare and dispatch in one call. Writes the per-expert recv counts to recv_tokens_per_expert
   // and the pre-drop per-rank total to total_recv_tokens_per_rank (nullable). expert_token_offsets
-  // (nullable) gets the padded offsets; the counts, total and offsets share one integer type.
+  // (nullable) gets the padded starts and, as an optional extra last element, the post-drop recv
+  // total; the counts, total and offsets share one integer type.
   void prepare_and_dispatch(NVTETensor handle_mem, const NVTETensor topk_idx,
                             const NVTETensor tokens, const NVTECommWindow& tokens_win,
                             const NVTETensor topk_weights, const NVTECommWindow& topk_weights_win,
