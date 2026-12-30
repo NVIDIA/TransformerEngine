@@ -591,7 +591,7 @@ void EPBackend::prepare(NVTETensor handle_mem, const NVTETensor topk_idx,
 
   // ncclEpUpdateHandle writes per-expert counts via expert_counters and, when
   // provided, the scalar pre-drop padded recv-slot total via recv_total_counter and the
-  // per-expert start rows via expert_offsets. An extra last element receives the post-drop total.
+  // per-expert start rows via expert_offsets, whose extra last element is the post-drop total.
   NVTEShape recv_tokens_per_expert_shape;
   ncclEpTensor_t recv_tokens_per_expert_desc;
   if (recv_tokens_per_expert != nullptr) {

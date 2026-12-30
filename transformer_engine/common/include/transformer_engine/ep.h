@@ -171,9 +171,9 @@ size_t nvte_ep_handle_mem_size(const NVTEEpLayerConfig* layer_cfg);
  *                                            drop. May be null.
  *  \param[out]    expert_offsets             Optional [num_local_experts] or
  *                                            [num_local_experts + 1] int32/int64 padded start
- *                                            row of each expert. The extra last element
- *                                            receives the padded recv total after any overflow
- *                                            drop. May be null.
+ *                                            row of each expert; the extra last element is the
+ *                                            padded recv total after any overflow drop. May be
+ *                                            null.
  *  \param[in]     layer_cfg                  Per-call layer configuration (struct_size set).
  *  \param[in]     stream                     CUDA stream.
  *

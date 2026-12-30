@@ -32,7 +32,7 @@ struct WorkspaceInit {
   int num_fills = 0;
 
   // The caller's expert_token_offsets [num_experts + 1] int64: expert 0's start (0), then the row
-  // ends. Set to derive the requant offsets below.
+  // ends. Read to derive the requant offsets below.
   int64_t* expert_offsets = nullptr;
   int num_experts = 0;
   // Optional [num_experts + 1] int64 element offsets of the requant grouped tensor:

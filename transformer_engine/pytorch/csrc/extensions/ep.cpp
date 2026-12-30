@@ -479,8 +479,8 @@ void ep_prepare(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens_pe
   auto total_recv_tokens_te = makeTransformerEngineTensor(
       total_recv_tokens.data_ptr(), Shape{static_cast<size_t>(total_recv_tokens.numel())},
       count_dtype);
-  // [num_local_experts] or [num_local_experts + 1] padded start row of each expert, for the
-  // overlapped GEMMs' layout. The extra last element is the post-drop recv total.
+  // [num_local_experts] or [num_local_experts + 1] padded start rows for the overlapped GEMMs;
+  // the extra last element is the post-drop recv total.
   TensorWrapper expert_offsets_te;
   if (expert_offsets.has_value()) {
     NVTE_CHECK(expert_offsets->scalar_type() == tokens_per_expert.scalar_type() &&

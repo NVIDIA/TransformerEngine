@@ -391,14 +391,13 @@ TYPED_TEST(EPDispatchTest, PrepareAndDispatch) {
   NVTE_CHECK_CUDA(cudaStreamDestroy(stream));
 }
 
-// nvte_ep_prepare writes the padded start row of each local expert to expert_offsets, then the
-// padded total when it has one more element.
+// nvte_ep_prepare writes the padded expert starts, and the padded total given one extra element.
 TYPED_TEST(EPDispatchTest, PrepareExpertOffsets) {
   using Tok = TypeParam;
   EP_PULL_FIXTURE();
   for (int variant = 0; variant < 4; ++variant) {
     const size_t alignment = (variant & 1) ? 16 : 0;
-    const bool has_total = (variant & 2) != 0;  // offsets with one more element than experts
+    const bool has_total = (variant & 2) != 0;  // one extra element for the total
     const size_t num_offsets = num_local_experts_ + (has_total ? 1 : 0);
     EPBuffers<Tok> buf;
     buf.alloc(num_tokens_, top_k_, hidden_dim_, num_local_experts_,
