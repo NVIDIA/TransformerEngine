@@ -133,7 +133,20 @@ def test_forward_backward(
     original_strided_batched_gemm = batched_linear_op.strided_batched_gemm
 
     def capture_strided_batched_gemm(*args, **kwargs):
-        gemm_calls.append((kwargs["layout"], args[0], args[1], kwargs.get("accumulate", False)))
+        a, b = args[0], args[1]
+        a_usage = (
+            (a._rowwise_data is not None, a._columnwise_data is not None)
+            if quantized_compute
+            else None
+        )
+        b_usage = (
+            (b._rowwise_data is not None, b._columnwise_data is not None)
+            if quantized_compute
+            else None
+        )
+        gemm_calls.append(
+            (kwargs["layout"], a, b, kwargs.get("accumulate", False), a_usage, b_usage)
+        )
         return original_strided_batched_gemm(*args, **kwargs)
 
     monkeypatch.setattr(
@@ -171,26 +184,21 @@ def test_forward_backward(
             atol=0,
         )
 
-    assert [layout for layout, _, _, _ in gemm_calls] == ["TN", "NN", "NT"]
+    assert [layout for layout, *_ in gemm_calls] == ["TN", "NN", "NT"]
     assert gemm_calls[-1][3] == (accumulate_into_main_grad and not overwrite_main_grad)
     if quantized_compute:
-
-        def assert_mxfp8_usage(tensor, *, rowwise: bool, columnwise: bool) -> None:
-            assert (tensor._rowwise_data is not None) == rowwise
-            assert (tensor._columnwise_data is not None) == columnwise
-
-        _, fprop_weight, fprop_input, _ = gemm_calls[0]
-        _, dgrad_weight, dgrad_grad_output, _ = gemm_calls[1]
-        _, wgrad_input, wgrad_grad_output, _ = gemm_calls[2]
-        assert_mxfp8_usage(fprop_weight, rowwise=True, columnwise=True)
-        assert_mxfp8_usage(fprop_input, rowwise=True, columnwise=True)
-        assert_mxfp8_usage(dgrad_weight, rowwise=True, columnwise=True)
-        assert_mxfp8_usage(dgrad_grad_output, rowwise=True, columnwise=True)
-        assert_mxfp8_usage(wgrad_input, rowwise=True, columnwise=True)
-        assert_mxfp8_usage(wgrad_grad_output, rowwise=True, columnwise=True)
+        _, fprop_weight, fprop_input, _, fprop_w_usage, fprop_x_usage = gemm_calls[0]
+        _, dgrad_weight, dgrad_dy, _, dgrad_w_usage, dgrad_dy_usage = gemm_calls[1]
+        _, wgrad_input, wgrad_dy, _, wgrad_x_usage, wgrad_dy_usage = gemm_calls[2]
+        assert fprop_w_usage == (True, True)
+        assert fprop_x_usage == (True, True)
+        assert dgrad_w_usage == (quantized_weight, True)
+        assert dgrad_dy_usage == (True, True)
+        assert wgrad_x_usage == (False, True)
+        assert wgrad_dy_usage == (True, True)
         assert dgrad_weight is fprop_weight
         assert wgrad_input is fprop_input
-        assert dgrad_grad_output is wgrad_grad_output
+        assert dgrad_dy is wgrad_dy
         if quantized_weight:
             assert fprop_weight is op.weight
             assert not op.weight._with_gemm_swizzled_scales
@@ -488,36 +496,23 @@ def test_two_dim_input_mxfp8_inference() -> None:
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
 @pytest.mark.parametrize("batch_dim", (0, -2))
 def test_phase_sharded_mxfp8_weight(batch_dim: int) -> None:
-    """MXFP8 primary weight needs only row-wise data in forward and column-wise data in backward."""
-    dtype = torch.bfloat16
-    device = torch.device("cuda")
-    batch_size, rows, in_features, out_features = 2, 64, 128, 96
-    in_shape = (
-        (batch_size, rows, in_features) if batch_dim == 0 else (rows, batch_size, in_features)
-    )
-    out_shape = (
-        (batch_size, rows, out_features) if batch_dim == 0 else (rows, batch_size, out_features)
-    )
+    """MXFP8 primary weight needs only row-wise in forward and column-wise in backward."""
+    shape = (2, 64, 128) if batch_dim == 0 else (64, 2, 128)
+    out_shape = (2, 64, 96) if batch_dim == 0 else (64, 2, 96)
     torch.manual_seed(17)
-    inp_data = torch.rand(in_shape, dtype=dtype, device=device)
-    grad_output = torch.rand(out_shape, dtype=dtype, device=device)
-
+    inp_data = torch.rand(shape, dtype=torch.bfloat16, device="cuda")
+    grad_out = torch.rand(out_shape, dtype=torch.bfloat16, device="cuda")
     recipe = make_recipe("mxfp8")
     with te.quantized_model_init(enabled=True, recipe=recipe):
         op = te_ops.BatchedLinear(
-            batch_size,
-            in_features,
-            out_features,
-            input_batch_dim=batch_dim,
-            dtype=dtype,
-            device=device,
+            2, 128, 96, input_batch_dim=batch_dim, dtype=torch.bfloat16, device="cuda"
         )
 
     inp_ref = inp_data.clone().requires_grad_(True)
     with te.autocast(enabled=True, recipe=recipe):
         out_ref = op(inp_ref)
-    out_ref.backward(grad_output)
-    dx_ref, dw_ref, db_ref = inp_ref.grad.clone(), op.weight.grad.clone(), op.bias.grad.clone()
+    out_ref.backward(grad_out)
+    refs = (out_ref, inp_ref.grad.clone(), op.weight.grad.clone(), op.bias.grad.clone())
     op.zero_grad(set_to_none=True)
 
     saved_col = (op.weight._columnwise_data, op.weight._columnwise_scale_inv)
@@ -525,27 +520,14 @@ def test_phase_sharded_mxfp8_weight(batch_dim: int) -> None:
     inp = inp_data.clone().requires_grad_(True)
     with te.autocast(enabled=True, recipe=recipe):
         out = op(inp)
+    with te.autocast(enabled=True, recipe=recipe):
+        out_missing = op(inp_data.clone().requires_grad_(True))
+    with pytest.raises(RuntimeError, match="missing column-wise data required for backward"):
+        out_missing.backward(grad_out)
 
     op.weight._rowwise_data = op.weight._rowwise_scale_inv = None
     op.weight._columnwise_data, op.weight._columnwise_scale_inv = saved_col
-    out.backward(grad_output)
+    out.backward(grad_out)
 
-    torch.testing.assert_close(out, out_ref, rtol=0, atol=0)
-    torch.testing.assert_close(inp.grad, dx_ref, rtol=0, atol=0)
-    torch.testing.assert_close(op.weight.grad, dw_ref, rtol=0, atol=0)
-    torch.testing.assert_close(op.bias.grad, db_ref, rtol=0, atol=0)
-
-
-@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
-def test_phase_sharded_mxfp8_weight_missing_columnwise_in_backward() -> None:
-    """Missing column-wise data is reported in backward rather than rejecting forward."""
-    recipe = make_recipe("mxfp8")
-    with te.quantized_model_init(enabled=True, recipe=recipe):
-        op = te_ops.BatchedLinear(2, 64, 64, bias=False, dtype=torch.bfloat16, device="cuda")
-
-    op.weight._columnwise_data = op.weight._columnwise_scale_inv = None
-    inp = torch.rand(2, 64, 64, dtype=torch.bfloat16, device="cuda", requires_grad=True)
-    with te.autocast(enabled=True, recipe=recipe):
-        output = op(inp)
-    with pytest.raises(RuntimeError, match="missing column-wise data required for backward"):
-        output.backward(torch.rand_like(output))
+    for got, ref in zip((out, inp.grad, op.weight.grad, op.bias.grad), refs):
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)

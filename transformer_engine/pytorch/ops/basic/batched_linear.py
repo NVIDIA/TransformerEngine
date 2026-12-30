@@ -569,15 +569,23 @@ class BatchedLinear(BasicOperation):
         output = self._apply_bias(output, dtype).view(output_shape)
 
         if ctx.requires_grad:
-            save_weight = input_requires_grad and not (
+            saved_input = None
+            if weight_requires_grad:
+                saved_input = input_ if save_original_input else gemm_x
+                if with_quantized_compute and not save_original_input:
+                    saved_input.update_usage(rowwise_usage=False, columnwise_usage=True)
+
+            saved_weight = None
+            if input_requires_grad and not (
                 with_mxfp8_compute
                 and gemm_w is self.weight
                 and isinstance(gemm_w, MXFP8TensorStorage)
-            )
-            ctx.save_for_backward(
-                (input_ if save_original_input else gemm_x) if weight_requires_grad else None,
-                gemm_w if save_weight else None,
-            )
+            ):
+                saved_weight = gemm_w
+                if with_quantized_compute and saved_weight is not self.weight:
+                    saved_weight.update_usage(rowwise_usage=False, columnwise_usage=True)
+
+            ctx.save_for_backward(saved_input, saved_weight)
             ctx.input_requires_grad = input_requires_grad
             ctx.weight_requires_grad = weight_requires_grad
             ctx.bias_requires_grad = bias_requires_grad
