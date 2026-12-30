@@ -38,6 +38,7 @@ from .reduce_scatter import ReduceScatter
 from .reshape import Reshape
 from .rmsnorm import RMSNorm
 from .silu_gate import SiLUGate
+from .swap_main_with_extra import SwapMainWithExtra
 from .swiglu import (
     ClampedSwiGLU,
     ScaledClampedQGeGLU,
