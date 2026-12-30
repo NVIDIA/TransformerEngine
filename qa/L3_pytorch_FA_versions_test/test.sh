@@ -166,6 +166,15 @@ do
       --junitxml="$XML_LOG_DIR/pytest_cp_uniform_flash_fa${fa_tag}.xml" \
       "$TE_PATH/tests/pytorch/attention/benchmark_cp.py::test_cp_benchmark_configs["{2,4,8}"-FlashAttention-"{p2p,all_gather,a2a}"-thd-uniform_256x2k]" \
       || test_fail "CP uniform correctness (FA $fa_version)"
+    if [[ "$fa_version" == 4.* ]]; then
+      # The P2P forward with A2A backward also runs at CP8 and in deterministic mode.
+      for nondeterministic in 1 0; do
+        NVTE_ALLOW_NONDETERMINISTIC_ALGO=$nondeterministic NVTE_TORCH_COMPILE=0 python3 -m pytest -v -s \
+          --junitxml="$XML_LOG_DIR/pytest_cp_p2p_fwd_a2a_bwd_nondeterministic${nondeterministic}_fa${fa_tag}.xml" \
+          "$TE_PATH/tests/pytorch/attention/test_attention_with_cp.py" -k p2p_fwd_a2a_bwd \
+          || test_fail "CP P2P forward with A2A backward, NVTE_ALLOW_NONDETERMINISTIC_ALGO=$nondeterministic (FA $fa_version)"
+      done
+    fi
   else
     if [ -n "$CP_FA_VERSION" ]; then
       echo "Skipping CP tests for FA $fa_version (CP uses FA $CP_FA_VERSION on sm$sm_arch)"

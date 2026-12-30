@@ -4,11 +4,16 @@
 
 """Context Parallelism."""
 import os
-from typing import List, Union, Tuple
+from typing import List, Optional, Union, Tuple
 import torch
+import triton
 import transformer_engine_torch as tex
 
 from transformer_engine.common.cudnn.graph import uses_ragged_attention_graph
+from transformer_engine.common.triton.cp_packing_utils import (
+    cp_pack_tensors_for_a2a,
+    cp_unpack_tensors_for_a2a,
+)
 
 from transformer_engine.pytorch.device import te_device_type
 from transformer_engine.pytorch.utils import (
@@ -1576,6 +1581,211 @@ def cp_p2p_bwd_flash_attn(
     return dq, dk, dv
 
 
+def is_p2p_fwd_a2a_bwd_supported(q, k, v, cp_size):
+    """Return whether the A2A backward of ``use_p2p_fwd_a2a_bwd`` supports these P2P inputs.
+
+    ``q``, ``k`` and ``v`` are the ``sbhd`` inputs of one CP rank. The A2A backward runs
+    FlashAttention 4 on SM100 or SM103 with CP size 2, 4 or 8, FP16 or BF16 tensors with a
+    contiguous head dimension, as many key/value heads as query heads, a head count divisible by
+    the CP size, and head dimensions (128, 128) or (192, 128).
+    """
+    from transformer_engine.pytorch.attention.dot_product_attention.backends import (
+        _flash_attn_bwd_v4,
+    )
+
+    return (
+        _flash_attn_bwd_v4 is not None
+        and get_device_compute_capability() in ((10, 0), (10, 3))
+        and cp_size in (2, 4, 8)
+        and all(t.ndim == 4 and t.device.type == te_device_type() for t in (q, k, v))
+        and q.shape == k.shape
+        and q.shape[:3] == v.shape[:3]
+        and q.shape[0] > 0
+        and q.shape[0] % 2 == 0
+        and q.shape[1] > 0
+        and q.shape[2] > 0
+        and q.shape[2] % cp_size == 0
+        and (q.shape[-1], v.shape[-1]) in ((128, 128), (192, 128))
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and all(t.dtype == q.dtype and t.device == q.device and t.stride(-1) == 1 for t in (k, v))
+        and q.stride(-1) == 1
+    )
+
+
+def p2p_fwd_a2a_bwd_communicate(
+    a2a_inputs: Tuple[torch.Tensor, ...],
+    cp_group: dist_group_type,
+    before_attn: bool,
+    softmax_lse: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, ...]:
+    """A2A communication of the ``use_p2p_fwd_a2a_bwd`` backward, all tensors in one exchange.
+
+    Before attention, ``a2a_inputs`` are the ``sbhd`` q, k, v, out and dout that the P2P forward
+    saved on this CP rank: q, out and dout of its two sequence chunks, and k and v of the chunks of
+    the next rank in the ring. ``softmax_lse`` is their ``[b, h, s]`` FP32 LSE. They are returned for
+    the whole sequence in sequence order and ``h // cp_size`` heads, followed by the LSE.
+
+    After attention, ``a2a_inputs`` are dq, dk and dv in that layout. They are returned for the two
+    sequence chunks of this rank and all heads.
+
+    The outputs are views of one buffer and keep every bit of the inputs.
+    """
+    cp_size = get_distributed_world_size(cp_group)
+    q, k, v = a2a_inputs[:3]
+    seqlen, batch, heads, _ = q.shape
+    head_dim_qk, head_dim_v = q.shape[-1], v.shape[-1]
+    if cp_size not in (2, 4, 8) or any(
+        t.dtype != q.dtype or t.dtype not in (torch.float16, torch.bfloat16) or t.stride(-1) != 1
+        for t in a2a_inputs
+    ):
+        raise ValueError(
+            "use_p2p_fwd_a2a_bwd requires CP size 2, 4 or 8 and FP16 or BF16 tensors with a"
+            f" contiguous head dimension, got CP size {cp_size} and"
+            f" {[(t.dtype, t.stride()) for t in a2a_inputs]}."
+        )
+    if (
+        (head_dim_qk, head_dim_v) not in ((128, 128), (192, 128))
+        or k.shape != q.shape
+        or v.shape[:3] != q.shape[:3]
+    ):
+        raise ValueError(
+            "use_p2p_fwd_a2a_bwd requires k shaped like q, v with the same [s, b, h], and head"
+            f" dimensions (128, 128) or (192, 128), got {tuple(q.shape)}, {tuple(k.shape)} and"
+            f" {tuple(v.shape)}."
+        )
+    # Before attention, each rank holds its two sequence chunks; after attention, all 2 * cp_size.
+    chunks = 2 if before_attn else 2 * cp_size
+    if min(seqlen, batch, heads) < 1 or seqlen % chunks or (before_attn and heads % cp_size):
+        raise ValueError(
+            "use_p2p_fwd_a2a_bwd requires two equal sequence chunks per CP rank and a head count"
+            f" divisible by the CP size, got [s, b, h] = {[seqlen, batch, heads]} at CP size"
+            f" {cp_size}."
+        )
+    # Each rank receives send_seqlen tokens of send_heads heads from every rank.
+    send_seqlen, send_heads = (
+        (seqlen, heads // cp_size) if before_attn else (seqlen // cp_size, heads)
+    )
+    if before_attn and (
+        softmax_lse.dtype != torch.float32 or softmax_lse.shape != (batch, heads, seqlen)
+    ):
+        raise ValueError(
+            f"Expected an FP32 softmax_lse of shape {(batch, heads, seqlen)}, got"
+            f" {softmax_lse.dtype} of shape {tuple(softmax_lse.shape)}."
+        )
+    packed_dim = (
+        2 * head_dim_qk + 3 * head_dim_v + 2 if before_attn else 2 * head_dim_qk + head_dim_v
+    )
+    grid = cp_size * send_seqlen * batch * send_heads
+    numel = grid * packed_dim
+    # Strided inputs can require 64-bit offsets even when the A2A buffers are small.
+    index64 = numel >= 2**31 or any(
+        sum((dim - 1) * stride for dim, stride in zip(t.shape, t.stride())) >= 2**31
+        for t in (*a2a_inputs, softmax_lse)
+        if t is not None
+    )
+    # The kernels copy 16-bit values, and NCCL moves the buffers as bytes.
+    send_buffer = torch.empty(numel * 2, dtype=torch.uint8, device=q.device)
+    recv_buffer = torch.empty_like(send_buffer)
+    # After attention, the kernels ignore their out and dout arguments.
+    out, dout = a2a_inputs[3:] if before_attn else (q, q)
+    # Each program copies one (rank, s, b, h) entry; one warp per program measured fastest.
+    cp_pack_tensors_for_a2a[(grid,)](
+        *(t.view(torch.int16) for t in (q, k, v, out, dout)),
+        softmax_lse.view(torch.int32) if before_attn else None,
+        send_buffer.view(torch.int16),
+        send_seqlen,
+        batch,
+        send_heads,
+        cp_size,
+        *q.stride()[:3],
+        *k.stride()[:3],
+        *v.stride()[:3],
+        *out.stride()[:3],
+        *dout.stride()[:3],
+        *(softmax_lse.stride() if before_attn else (0, 0, 0)),
+        head_dim_qk,
+        head_dim_v,
+        before_attn,
+        packed_dim,
+        triton.next_power_of_2(packed_dim),
+        index64,
+        num_warps=1,
+    )
+    torch.distributed.all_to_all_single(recv_buffer, send_buffer, group=cp_group)
+    # The send buffer is free after the A2A and holds the outputs.
+    out_seqlen, out_heads = (
+        (seqlen * cp_size, send_heads) if before_attn else (send_seqlen, heads * cp_size)
+    )
+    out_numel = out_seqlen * batch * out_heads
+    head_dims = (head_dim_qk, head_dim_qk, head_dim_v)
+    if before_attn:
+        head_dims += (head_dim_v, head_dim_v)
+    # The FP32 LSE takes two 16-bit values per entry after the other outputs.
+    parts = send_buffer.view(q.dtype).split(
+        [out_numel * head_dim for head_dim in head_dims] + ([2 * out_numel] if before_attn else [])
+    )
+    outputs = [
+        part.view(out_seqlen, batch, out_heads, head_dim)
+        for part, head_dim in zip(parts, head_dims)
+    ]
+    softmax_lse_out = (
+        parts[-1].view(torch.float32).view(batch, out_heads, out_seqlen) if before_attn else None
+    )
+    unpacked = outputs if before_attn else outputs + outputs[:1] * 2
+    cp_unpack_tensors_for_a2a[(grid,)](
+        recv_buffer.view(torch.int16),
+        *(t.view(torch.int16) for t in unpacked),
+        softmax_lse_out.view(torch.int16) if before_attn else None,
+        send_seqlen,
+        batch,
+        send_heads,
+        cp_size,
+        head_dim_qk,
+        head_dim_v,
+        before_attn,
+        packed_dim,
+        triton.next_power_of_2(packed_dim),
+        index64,
+        num_warps=1,
+    )
+    return (*outputs, softmax_lse_out) if before_attn else tuple(outputs)
+
+
+def p2p_fwd_a2a_bwd_flash_attn_bwd(
+    q, k, v, out, dout, softmax_lse, cp_group, softmax_scale, deterministic
+):
+    """Attention backward of ``use_p2p_fwd_a2a_bwd`` with one FlashAttention 4 call.
+
+    ``q``, ``k``, ``v``, ``out``, ``dout`` and ``softmax_lse`` are the tensors that the P2P forward
+    saved on this CP rank (see :func:`p2p_fwd_a2a_bwd_communicate`). An A2A gives each rank the whole
+    sequence of ``h // cp_size`` heads, FlashAttention 4 computes their causal gradients, and a
+    second A2A returns dq, dk and dv for the two sequence chunks of this rank.
+    """
+    from transformer_engine.pytorch.attention.dot_product_attention.backends import (
+        _flash_attn_bwd_v4,
+    )
+
+    q, k, v, out, dout, softmax_lse = p2p_fwd_a2a_bwd_communicate(
+        (q, k, v, out, dout), cp_group, True, softmax_lse=softmax_lse
+    )
+    dq, dk, dv = _flash_attn_bwd_v4(
+        q.transpose(0, 1),
+        k.transpose(0, 1),
+        v.transpose(0, 1),
+        out.transpose(0, 1),
+        dout.transpose(0, 1),
+        softmax_lse,
+        softmax_scale=softmax_scale,
+        causal=True,
+        deterministic=deterministic,
+    )
+    # The gathered tensors share one buffer; release it before the second A2A allocates.
+    del q, k, v, out, dout, softmax_lse
+    return p2p_fwd_a2a_bwd_communicate(
+        (dq.transpose(0, 1), dk.transpose(0, 1), dv.transpose(0, 1)), cp_group, False
+    )
+
+
 class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
     """
     Attention implementation with context parallelism. Exchange KV between CP ranks
@@ -1586,6 +1796,11 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
     heads in low-level CP groups and parallelizes sequence dimension in high-level CP
     groups. For more details, please refer to `LongVILA <https://arxiv.org/abs/2408.10188>`_
     and `USP <https://arxiv.org/abs/2405.07719>`_.
+
+    With ``use_p2p_fwd_a2a_bwd``, the backward of supported inputs exchanges the saved
+    tensors with A2A and runs one FlashAttention 4 backward over the whole sequence for
+    ``h // cp_size`` heads (:func:`p2p_fwd_a2a_bwd_flash_attn_bwd`). It is a separate path
+    from :class:`AttnFuncWithCPAndQKVOA2A`, which uses A2A in both forward and backward.
     """
 
     @staticmethod
@@ -1622,6 +1837,7 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
         use_flash_attn_4,
         fp8_output,
         layer_number,
+        use_p2p_fwd_a2a_bwd,
     ):
         # pylint: disable=missing-function-docstring
 
@@ -1646,6 +1862,41 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
         batch_p2p_comm = int(os.getenv("NVTE_BATCH_MHA_P2P_COMM", "0")) or (
             device_compute_capability < (10, 0) and cp_size == 2
         )
+
+        # Inputs that the A2A backward does not support keep the P2P backward.
+        ctx.use_p2p_fwd_a2a_bwd = False
+        if (
+            use_p2p_fwd_a2a_bwd
+            and not torch.compiler.is_compiling()
+            and all(
+                (
+                    is_training,
+                    use_fused_attention,
+                    not fp8,
+                    dropout_p == 0,
+                    softcap == 0,
+                    not return_max_logit,
+                    attn_mask_type == "causal",
+                    attn_bias_type == "no_bias",
+                    attn_bias is None,
+                    qkv_format == "sbhd",
+                    cp_group_a2a is None,
+                    cu_seqlens_q_padded is None,
+                    cu_seqlens_kv_padded is None,
+                )
+            )
+            and is_p2p_fwd_a2a_bwd_supported(q, k, v, cp_size)
+        ):
+            # FusedAttention slices the cached lengths without copying. Match
+            # that storage without reading device values during graph capture.
+            full_lengths = dpa_utils.get_full_cu_seqlens(q.shape[1], q.shape[0] * cp_size, q.device)
+            ctx.use_p2p_fwd_a2a_bwd = all(
+                lengths is not None
+                and lengths.shape == full_lengths.shape
+                and lengths.stride() == full_lengths.stride()
+                and lengths.data_ptr() == full_lengths.data_ptr()
+                for lengths in (cu_seqlens_q, cu_seqlens_kv)
+            )
 
         # set up attention args
         if softmax_scale is None:
@@ -2483,6 +2734,22 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
             cu_seqlens_kv_padded,
             *other_tensors,
         ) = restore_from_func_ctx(ctx)
+        if ctx.use_p2p_fwd_a2a_bwd:
+            # kv holds the chunks of the next CP rank, which the last P2P step left here.
+            dq, dk, dv = p2p_fwd_a2a_bwd_flash_attn_bwd(
+                q.reshape(ctx.orig_q_shape),
+                kv[: ctx.k_numel].reshape(ctx.orig_k_shape),
+                kv[ctx.k_numel :].reshape(ctx.orig_v_shape),
+                out.reshape(ctx.orig_o_shape),
+                dout.reshape(ctx.orig_o_shape),
+                softmax_lse,
+                ctx.cp_group,
+                ctx.softmax_scale,
+                ctx.deterministic,
+            )
+            nvtx_range_pop(f"{nvtx_label}")
+            return (None, dq, dk, dv) + (None,) * 28
+
         cu_seqlens_q_per_step = other_tensors[:cp_size]
         cu_seqlens_kv_per_step = other_tensors[cp_size : cp_size * 2]
         rng_states = other_tensors[cp_size * 2 : cp_size * 3]
@@ -3183,6 +3450,7 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
             None,
             None,
             attn_dbias,
+            None,
             None,
             None,
             None,
@@ -5562,6 +5830,7 @@ def attn_forward_func_with_cp(
     layer_number=1,
     return_max_logit=False,
     load_balancing_strategy=CPLoadBalancingStrategy.DUAL_CHUNK_SWAP,
+    use_p2p_fwd_a2a_bwd=False,
 ) -> torch.Tensor:
     """
     Attention implementation with context parallelism (CP). CP partitions tensors along the sequence
@@ -5578,6 +5847,10 @@ def attn_forward_func_with_cp(
     FusedAttention, or FlashAttention with ``pad_between_seqs=False``. Input producers
     must use the same strategy when partitioning inputs with
     :func:`get_batch_on_this_cp_rank` or :func:`get_thd_partitioned_indices`.
+
+    ``use_p2p_fwd_a2a_bwd`` applies to ``cp_comm_type = 'p2p'`` with FusedAttention: supported
+    inputs keep the P2P forward and run the backward with A2A and FlashAttention 4 (see
+    :class:`AttnFuncWithCPAndKVP2P`).
 
     For qkv_format = {'bshd', 'sbhd'}, the token re-ordering is illustrated as below, for an example
     use case of s = 12, attn_mask_type = 'causal', and cp_size = 2. seq_pos indicates each token's position
@@ -5746,6 +6019,7 @@ def attn_forward_func_with_cp(
             use_flash_attn_4,
             fp8_output,
             layer_number,
+            use_p2p_fwd_a2a_bwd,
         ]
         out = AttnFuncWithCPAndKVP2P.apply(*args)
     elif cp_comm_type == "all_gather":
