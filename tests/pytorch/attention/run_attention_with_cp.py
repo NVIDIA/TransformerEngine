@@ -33,7 +33,9 @@ from transformer_engine.pytorch import (
     DotProductAttention,
     Float8Quantizer,
     Float8CurrentScalingQuantizer,
+    MultiheadAttention,
     MXFP8Quantizer,
+    TransformerLayer,
 )
 from transformer_engine.common.recipe import (
     DelayedScaling,
@@ -1278,6 +1280,46 @@ def _p2p_fwd_a2a_bwd_case(batch, num_gqa_groups=16, attn_mask_type="causal", dro
         use_p2p_fwd_a2a_bwd=True,
     )
     return module, inputs, _dual_chunk_swap_chunks(gradient, _pool_cp_comm_group)
+
+
+def run_p2p_fwd_a2a_bwd_setters(log_level=logging.WARNING):
+    """Check that the setters of MultiheadAttention and TransformerLayer pass
+    ``use_p2p_fwd_a2a_bwd`` to their DotProductAttention, which rejects it unless
+    ``cp_comm_type="p2p"``.
+    """
+    logging.root.setLevel(log_level)
+    ranks = list(range(dist.get_world_size(_pool_cp_comm_group)))
+    for module in (
+        MultiheadAttention(256, 2),
+        TransformerLayer(256, 512, 2),
+    ):
+        name = type(module).__name__
+        attention = [m for m in module.modules() if isinstance(m, DotProductAttention)]
+        assert attention, f"{name} has no DotProductAttention"
+        for use_p2p_fwd_a2a_bwd in (True, False):
+            module.set_context_parallel_group(
+                _pool_cp_comm_group,
+                ranks,
+                torch.cuda.Stream(),
+                "p2p",
+                use_p2p_fwd_a2a_bwd=use_p2p_fwd_a2a_bwd,
+            )
+            assert all(
+                m.use_p2p_fwd_a2a_bwd is use_p2p_fwd_a2a_bwd for m in attention
+            ), f"{name} did not pass use_p2p_fwd_a2a_bwd={use_p2p_fwd_a2a_bwd}"
+        for cp_comm_type in ("a2a", "all_gather"):
+            try:
+                module.set_context_parallel_group(
+                    _pool_cp_comm_group,
+                    ranks,
+                    torch.cuda.Stream(),
+                    cp_comm_type,
+                    use_p2p_fwd_a2a_bwd=True,
+                )
+            except ValueError as error:
+                assert "cp_comm_type='p2p'" in str(error), error
+            else:
+                raise AssertionError(f"{name} accepted use_p2p_fwd_a2a_bwd with {cp_comm_type=}")
 
 
 def run_p2p_fwd_a2a_bwd_communicate(log_level=logging.WARNING):

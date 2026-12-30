@@ -889,6 +889,12 @@ def test_cp_with_fused_attention_p2p_fwd_a2a_bwd(cp_pool, cp_size, model, dtype)
 
 
 @pytest.mark.skipif(get_device_compute_capability() < (8, 0), reason="CP tests require sm80+.")
+def test_cp_p2p_fwd_a2a_bwd_setters(cp_pool):
+    """Check that MultiheadAttention and TransformerLayer pass ``use_p2p_fwd_a2a_bwd`` on."""
+    _submit(cp_pool(2), worker="run_p2p_fwd_a2a_bwd_setters", log_level=pytest_logging_level)
+
+
+@pytest.mark.skipif(get_device_compute_capability() < (8, 0), reason="CP tests require sm80+.")
 @pytest.mark.parametrize("cp_size", [2, 4, 8])
 def test_cp_p2p_fwd_a2a_bwd_communicate(cp_pool, cp_size):
     """Check that the A2A of ``use_p2p_fwd_a2a_bwd`` keeps every bit, with 64-bit offsets too."""
