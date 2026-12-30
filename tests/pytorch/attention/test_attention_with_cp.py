@@ -847,6 +847,17 @@ model_configs_p2p_fwd_a2a_bwd = {
     "cp_1_6": ModelConfig(2, 4096, 16, 128, attn_mask_type="causal"),  # MHA
     "cp_3_1": model_configs_fused_attn["cp_3_1"],  # MLA
 }
+# Inputs of the use_p2p_fwd_a2a_bwd fallback test. The cu_seqlens and missing_fa4 modes use supported
+# inputs and pass explicit sequence lengths or hide FlashAttention 4.
+model_configs_p2p_fwd_a2a_bwd_fallback = {
+    "gqa": ModelConfig(1, 1024, 16, 192, num_gqa_groups=4, head_dim_v=128, attn_mask_type="causal"),
+    "no_mask": ModelConfig(1, 1024, 16, 192, head_dim_v=128),
+    "dropout": ModelConfig(
+        1, 1024, 16, 192, head_dim_v=128, dropout_p=0.1, attn_mask_type="causal"
+    ),
+    "cu_seqlens": ModelConfig(1, 1024, 16, 192, head_dim_v=128, attn_mask_type="causal"),
+    "missing_fa4": ModelConfig(1, 1024, 16, 192, head_dim_v=128, attn_mask_type="causal"),
+}
 
 p2p_fwd_a2a_bwd_supported = pytest.mark.skipif(
     get_device_compute_capability() not in ((10, 0), (10, 3))
@@ -915,11 +926,25 @@ def test_cp_with_fused_attention_p2p_fwd_a2a_bwd_graph_replay(cp_pool):
 
 
 @p2p_fwd_a2a_bwd_supported
-@pytest.mark.parametrize("mode", ["gqa", "no_mask", "dropout", "cu_seqlens", "missing_fa4"])
+@pytest.mark.parametrize("mode", model_configs_p2p_fwd_a2a_bwd_fallback.keys())
 def test_cp_with_fused_attention_p2p_fwd_a2a_bwd_fallback(cp_pool, mode):
     """Check that inputs the A2A backward does not support keep the P2P backward."""
+    pool = cp_pool(2)
+    config = copy.deepcopy(model_configs_p2p_fwd_a2a_bwd_fallback[mode])
+    config.context_parallel = True
+    config.cp_comm_type = "p2p"
+    available_backends, *_ = get_available_attention_backends(
+        config,
+        qkv_dtype=torch.bfloat16,
+        qkv_layout="sbhd_sbhd_sbhd",
+        is_training=True,
+        deterministic=_deterministic,
+        cp_size=2,
+    )
+    if not available_backends[1]:
+        pytest.skip("No attention backend available.")
     _submit(
-        cp_pool(2),
+        pool,
         worker="run_p2p_fwd_a2a_bwd_fallback",
         mode=mode,
         deterministic=_deterministic,

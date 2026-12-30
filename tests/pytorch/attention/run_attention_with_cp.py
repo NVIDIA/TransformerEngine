@@ -26,6 +26,7 @@ from test_attention_with_cp import (
     model_configs_flash_attn,
     model_configs_fused_attn,
     model_configs_p2p_fwd_a2a_bwd,
+    model_configs_p2p_fwd_a2a_bwd_fallback,
 )
 from transformer_engine.pytorch import (
     autocast,
@@ -1252,25 +1253,42 @@ def _gather_sequence(tensor, group, kv_shift=0):
     return torch.cat(chunks).chunk(world_size, dim=2)[rank].contiguous()
 
 
-def _p2p_fwd_a2a_bwd_case(batch, num_gqa_groups=16, attn_mask_type="causal", dropout_p=0.0):
-    """Return a DotProductAttention with ``use_p2p_fwd_a2a_bwd``, its inputs on this rank and the
-    gradient of its output. The CP group is the world group of the pool.
+def _p2p_fwd_a2a_bwd_case(config):
+    """Return a DotProductAttention for ``config`` with ``use_p2p_fwd_a2a_bwd``, its BF16 inputs on
+    this rank and the gradient of its output. The CP group is the world group of the pool.
     """
     world_size = dist.get_world_size()
     torch.manual_seed(2026)
     full = [
-        torch.randn(1024, batch, heads, head_dim, device="cuda", dtype=torch.bfloat16)
-        for heads, head_dim in ((16, 192), (num_gqa_groups, 192), (num_gqa_groups, 128))
+        torch.randn(
+            config.max_seqlen_q,
+            config.batch_size,
+            heads,
+            head_dim,
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        for heads, head_dim in (
+            (config.num_heads, config.head_dim_qk),
+            (config.num_gqa_groups, config.head_dim_qk),
+            (config.num_gqa_groups, config.head_dim_v),
+        )
     ]
     inputs = [_dual_chunk_swap_chunks(t, _pool_cp_comm_group).requires_grad_() for t in full]
-    gradient = torch.randn(1024, batch, 16 * 128, device="cuda", dtype=torch.bfloat16)
+    gradient = torch.randn(
+        config.max_seqlen_q,
+        config.batch_size,
+        config.num_heads * config.head_dim_v,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
     module = DotProductAttention(
-        16,
-        (192, 128),
-        num_gqa_groups=num_gqa_groups,
-        attention_dropout=dropout_p,
+        config.num_heads,
+        config.kv_channels,
+        num_gqa_groups=config.num_gqa_groups,
+        attention_dropout=config.dropout_p,
         qkv_format="sbhd",
-        attn_mask_type=attn_mask_type,
+        attn_mask_type=config.attn_mask_type,
     ).cuda()
     module.set_context_parallel_group(
         _pool_cp_comm_group,
@@ -1408,7 +1426,9 @@ def run_p2p_fwd_a2a_bwd_graph_replay(deterministic="False", log_level=logging.WA
     logging.root.setLevel(log_level)
     _set_p2p_fwd_a2a_bwd_environment(deterministic)
     for batch in (1, 2):
-        module, inputs, gradient = _p2p_fwd_a2a_bwd_case(batch)
+        module, inputs, gradient = _p2p_fwd_a2a_bwd_case(
+            ModelConfig(batch, 1024, 16, 192, head_dim_v=128, attn_mask_type="causal")
+        )
         warmup = torch.cuda.Stream()
         warmup.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(warmup):
@@ -1451,12 +1471,7 @@ def run_p2p_fwd_a2a_bwd_fallback(mode, deterministic="False", log_level=logging.
     """
     logging.root.setLevel(log_level)
     _set_p2p_fwd_a2a_bwd_environment(deterministic)
-    case_kwargs = {
-        "gqa": {"num_gqa_groups": 4},
-        "no_mask": {"attn_mask_type": "no_mask"},
-        "dropout": {"dropout_p": 0.1},
-    }
-    module, inputs, gradient = _p2p_fwd_a2a_bwd_case(1, **case_kwargs.get(mode, {}))
+    module, inputs, gradient = _p2p_fwd_a2a_bwd_case(model_configs_p2p_fwd_a2a_bwd_fallback[mode])
     forward_kwargs = {}
     if mode == "cu_seqlens":
         cu_seqlens = torch.tensor([0, 1024], dtype=torch.int32, device="cuda")
