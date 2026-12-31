@@ -243,23 +243,15 @@ ep::EpDispatchGemmConfig fc2_dgrad_config(const EpGemmContext& ctx, size_t rows,
   return config;
 }
 
-// The FC1 dgrad GEMM of the backward dispatch_gemm, of [rows, k] inputs and hidden output columns. With a weight
-// gradient the dispatch backward starts behind the weight gradient, so the GEMM publishes
-// nothing and runs alone on every SM in the stock tile order; without one the dispatch backward
-// follows the GEMM's chunks. The chunk width is the overlap config's, the same on every rank.
+// The FC1 dgrad GEMM of the backward dispatch_gemm, of [rows, k] inputs and hidden output columns.
+// The dispatch backward follows the GEMM's chunks. The chunk width is the overlap config's, the
+// same on every rank.
 ep::EpCombineGemmConfig fc1_dgrad_config(const EpGemmContext& ctx, size_t rows, size_t k,
                                          size_t hidden, size_t num_experts,
-                                         NVTEScalingMode scaling_mode, bool with_wgrad) {
+                                         NVTEScalingMode scaling_mode) {
   const size_t chunk = combine_chunk(hidden, ctx.overlap_cfg.combine_chunk_hidden);
-  return ep::EpCombineGemmConfig{rows,
-                                 k,
-                                 hidden,
-                                 num_experts,
-                                 with_wgrad ? ctx.all_clusters : ctx.combine_clusters,
-                                 with_wgrad ? 0 : chunk,
-                                 !with_wgrad,
-                                 true,
-                                 scaling_mode};
+  return ep::EpCombineGemmConfig{rows,  k,    hidden, num_experts, ctx.combine_clusters,
+                                 chunk, true, true,   scaling_mode};
 }
 
 // Which optional slices the per-call scratch holds, and their sizes.
@@ -325,11 +317,6 @@ struct GemmScratch {
     signal_capacity = static_cast<int>(num_chunks);
     init.fill_bytes(base, layout.signal, ep::kFillZero);
     init.fill_words(signal, signal_capacity, ep::kFillMinusOne);
-  }
-
-  // A GEMM that publishes nothing: its whole workspace starts at zero.
-  void init_no_flags(const ep::WorkspaceLayout& layout) {
-    init.fill_bytes(base, layout.total_bytes, ep::kFillZero);
   }
 
   // The layout entries a fused dispatch sets are unset (-1) until it does.
@@ -488,17 +475,31 @@ std::optional<Wgrad> make_wgrad(const EpGemmContext& ctx, const Tensor& grad, co
   return wgrad;
 }
 
-// One weight-gradient launch on num_clusters clusters: a plain launch that starts once the kernel
-// before it completes. With config.dependents_at_entry the kernel behind it starts at its entry.
-void launch_wgrad(const Wgrad& wgrad, const GemmScratch& scratch, int num_clusters,
-                  cudaStream_t stream) {
-  ep::EpWgradConfig config = wgrad.config;
-  config.num_clusters = num_clusters;
+// The weight-gradient kernel on num_clusters clusters, compiled ahead of its launch.
+struct WgradKernel {
+  ep::EpWgradConfig config;
   ep::WorkspaceLayout layout;
-  const tvm::ffi::Function gemm = get_gemm(config, &layout);
-  NVTE_CHECK(
-      layout.total_bytes <= wgrad.layout.total_bytes && layout.counter == wgrad.layout.counter,
-      "the weight-gradient workspace layout depends on its cluster count");
+  tvm::ffi::Function gemm;
+};
+
+WgradKernel prepare_wgrad(const Wgrad& wgrad, int num_clusters) {
+  WgradKernel kernel{wgrad.config, {}, {}};
+  kernel.config.num_clusters = num_clusters;
+  kernel.gemm = get_gemm(kernel.config, &kernel.layout);
+  NVTE_CHECK(kernel.layout.total_bytes <= wgrad.layout.total_bytes &&
+                 kernel.layout.counter == wgrad.layout.counter,
+             "the weight-gradient workspace layout depends on its cluster count");
+  return kernel;
+}
+
+// One weight-gradient launch: a plain launch that starts once the kernel before it completes. With
+// config.dependents_at_entry it starts beside the kernel before it and ends after it, and the
+// kernel behind it starts at its entry.
+void launch_wgrad(const Wgrad& wgrad, const WgradKernel& kernel, const GemmScratch& scratch,
+                  cudaStream_t stream) {
+  const ep::EpWgradConfig& config = kernel.config;
+  const ep::WorkspaceLayout& layout = kernel.layout;
+  const tvm::ffi::Function& gemm = kernel.gemm;
   const size_t rows = wgrad.grad->shape()[0];
   const size_t crows = config.rows;
   auto out = wrap_rowwise(*wgrad.weight_grad, false);
@@ -518,6 +519,11 @@ void launch_wgrad(const Wgrad& wgrad, const GemmScratch& scratch, int num_cluste
   auto grad = at_rows(wrap_rowwise(*wgrad.grad, true), rows, crows);
   auto x = at_rows(wrap_rowwise(*wgrad.x, true), rows, crows);
   gemm(&grad, &x, &out, &row_ends, &ws, &counter, static_cast<void*>(stream));
+}
+
+void launch_wgrad(const Wgrad& wgrad, const GemmScratch& scratch, int num_clusters,
+                  cudaStream_t stream) {
+  launch_wgrad(wgrad, prepare_wgrad(wgrad, num_clusters), scratch, stream);
 }
 
 // Requantizes t's received rows from rowwise data and compact scales into columnwise data with
@@ -652,7 +658,7 @@ size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t 
     ScratchSpec spec{ne, rows};
     spec.wgrad_bytes =
         wg ? wgrad_workspace_bytes(ctx, rows, 2 * ffn_dim, hidden_dim, ne, mx, true) : 0;
-    consider(fc1_dgrad_config(ctx, rows, 2 * ffn_dim, hidden_dim, ne, mx, wg), spec);
+    consider(fc1_dgrad_config(ctx, rows, 2 * ffn_dim, hidden_dim, ne, mx), spec);
   }
   return need;
 }
@@ -1109,6 +1115,7 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   const Tensor& weight_t = get_tensor(weight, "weight");
   const Tensor& grad_recv_tokens_t = get_tensor(grad_recv_tokens, "grad_recv_tokens");
   const Tensor& grad_tokens_t = get_tensor(grad_tokens, "grad_tokens");
+  const Tensor& grad_topk_weights_t = get_tensor(grad_topk_weights, "grad_topk_weights");
   const Tensor* const wgrad_input_t = transformer_engine::convertNVTETensor(wgrad_input);
   const Tensor* const weight_grad_t = transformer_engine::convertNVTETensor(weight_grad);
 
@@ -1127,6 +1134,10 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   check_2d(grad_recv_tokens_t, rows, hidden, "grad_recv_tokens");
   NVTE_CHECK(grad_tokens_t.shape().size() == 2 && grad_tokens_t.shape()[1] == hidden,
              "grad_tokens must be [T, ", hidden, "]");
+  // The reduce takes these after the return, which must be followed by it.
+  NVTE_CHECK(grad_topk_weights_t.shape().size() == 2 &&
+                 grad_topk_weights_t.shape()[0] == grad_tokens_t.shape()[0],
+             "grad_topk_weights must be [T, top_k]");
   check_expert_token_offsets(expert_token_offsets_t, num_experts);
   check_vector(grad_recv_topk_weights_t, rows, DType::kFloat32, "grad_recv_topk_weights");
   const NVTEScalingMode scaling_mode = overlap_scaling_mode(grad_gemm_out_t);
@@ -1149,25 +1160,27 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   const size_t chunk = combine_chunk(hidden, ctx.overlap_cfg.combine_chunk_hidden);
   const size_t num_chunks = DIVUP(hidden, chunk);
 
-  // The weight gradient runs beside the dispatch backward.
+  // The return follows the GEMM's chunks, the weight gradient overlaps the return, and the reduce
+  // ends after the weight gradient.
   ep::WorkspaceLayout layout;
   const ep::EpCombineGemmConfig config =
-      fc1_dgrad_config(ctx, crows, k, hidden, num_experts, scaling_mode, wgrad.has_value());
+      fc1_dgrad_config(ctx, crows, k, hidden, num_experts, scaling_mode);
   const tvm::ffi::Function gemm = get_gemm(config, &layout);
   ScratchSpec scratch_spec{num_experts, crows};
   scratch_spec.wgrad_bytes = wgrad ? wgrad->layout.total_bytes : 0;
   GemmScratch scratch =
       claim_scratch(ws_base, ws_bytes, layout.total_bytes, scratch_spec, expert_token_offsets_t);
-  if (wgrad) {
-    scratch.init_no_flags(layout);
-  } else {
-    scratch.init_chunk_flags(layout, num_chunks);
-  }
+  scratch.init_chunk_flags(layout, num_chunks);
   if (wgrad) {
     scratch.init_wgrad_counter(wgrad->layout);
   }
   if (requant) {
     scratch.init_requant_offsets(hidden);
+  }
+  // Compiled before the return, which must be followed by its reduce.
+  std::optional<WgradKernel> wgrad_kernel;
+  if (wgrad) {
+    wgrad_kernel = prepare_wgrad(*wgrad, ctx.combine_clusters);
   }
   ep::init_workspace(scratch.init, stream);
   // The columnwise wgrad_input, before the GEMM. It reads the resident dispatched tokens, so it
@@ -1176,8 +1189,7 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
     launch_requant(*wgrad_input_t, scratch, rows, hidden, num_experts, stream);
   }
 
-  // Without a weight gradient the GEMM fills the chunk flags and the dispatch backward is its
-  // programmatic dependent; with one the GEMM publishes nothing and runs to completion first.
+  // The GEMM fills the chunk flags and the dispatch backward return is its programmatic dependent.
   auto a = at_rows(wrap_rowwise(grad_gemm_out_t, true), rows, crows);
   auto d = at_rows(wrap_rowwise(grad_recv_tokens_t, true), rows, crows);
   auto row_ends = wrap_row_ends(scratch);
@@ -1194,21 +1206,28 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
     auto b = wrap_rowwise(weight_t, false);
     gemm(&a, &b, &d, &row_ends, &alpha, &prob, &ws, static_cast<void*>(stream));
   }
-  // The weight gradient starts once the GEMM completes and lets the dispatch backward in.
-  if (wgrad) {
-    // The push launches its reduce after the wgrad, so the wgrad keeps every SM beside the comm.
-    launch_wgrad(*wgrad, scratch, ctx.num_clusters, stream);
-  }
 
   NVTECommWindow no_window{};
   TensorWrapper signal(scratch.signal, std::vector<size_t>{num_chunks}, DType::kInt32);
   const ep::EpSignal combine_signal{signal.data(), chunk};
-  // Behind a weight gradient the dgrad has completed, so the push is unsignaled and NCCL EP launches
-  // it as the weight gradient's programmatic dependent. Peers must agree on the choice: every rank
-  // of the group computes the weight gradient or none does.
-  ctx.backend.dispatch_bwd(handle_mem, grad_recv_tokens, no_window, grad_recv_topk_weights,
-                           no_window, grad_tokens, grad_topk_weights,
-                           wgrad ? nullptr : &combine_signal, ctx.layer_cfg, stream);
+  ctx.backend.dispatch_bwd_return(handle_mem, grad_recv_tokens, no_window, grad_recv_topk_weights,
+                                  no_window, static_cast<int>(grad_tokens_t.shape()[0]),
+                                  &combine_signal, ctx.layer_cfg, stream);
+  // The return is always followed by its reduce.
+  try {
+    if (wgrad) {
+      launch_wgrad(*wgrad, *wgrad_kernel, scratch, stream);
+    }
+  } catch (...) {
+    try {
+      ctx.backend.dispatch_bwd_reduce(handle_mem, grad_tokens, grad_topk_weights, ctx.layer_cfg,
+                                      stream);
+    } catch (...) {
+    }
+    throw;
+  }
+  ctx.backend.dispatch_bwd_reduce(handle_mem, grad_tokens, grad_topk_weights, ctx.layer_cfg,
+                                  stream);
 }
 
 }  // extern "C"

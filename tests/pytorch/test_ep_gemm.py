@@ -252,6 +252,7 @@ def _run_wgrad(
     n=512,
     kernel_class=None,
     dependents_at_entry=False,
+    behind_kernel=False,
 ):
     """Run one weight-gradient kernel and return its operands, initial gradient and result."""
     device = torch.device("cuda")
@@ -290,6 +291,8 @@ def _run_wgrad(
     # Tile counter in the workspace; the kernel does not reset it.
     counter = torch.zeros(1, dtype=torch.int32, device=device)
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+    if behind_kernel:
+        torch.cuda._sleep(10**8)
     if mxfp8:
         launch(
             grad, x, _unit_e8m0(rows * m // 32, device), _unit_e8m0(rows * n // 32, device),
@@ -315,13 +318,20 @@ def _run_wgrad(
     ],
 )
 @pytest.mark.parametrize("dependents_at_entry", [False, True])
+@pytest.mark.parametrize("behind_kernel", [False, True])
 @requires_kernels
 def test_wgrad_gemm_matches_reference(
-    mxfp8, fp32_out, accumulate, rows_per_expert, dependents_at_entry
+    mxfp8, fp32_out, accumulate, rows_per_expert, dependents_at_entry, behind_kernel
 ):
-    """Grouped weight gradient matches a float32 reference; empty experts keep their input."""
+    """Grouped weight gradient matches a float32 reference, also launched behind a long kernel;
+    empty experts keep their input."""
     grad, x, base, weight_grad = _run_wgrad(
-        rows_per_expert, mxfp8, fp32_out, accumulate, dependents_at_entry=dependents_at_entry
+        rows_per_expert,
+        mxfp8,
+        fp32_out,
+        accumulate,
+        dependents_at_entry=dependents_at_entry,
+        behind_kernel=behind_kernel,
     )
     ref = base.clone()
     start = 0
@@ -357,14 +367,17 @@ def test_wgrad_gemm_reuse_matches_reference():
 @pytest.mark.parametrize("dependents_at_entry", [False, True])
 @requires_kernels
 def test_wgrad_pdl_options(mxfp8, fp32_out, dependents_at_entry):
-    """A weight gradient is a plain launch that lets the kernel behind it start at entry only when
-    asked."""
+    """A weight gradient overlaps the kernel before it only when asked, and the stock MXFP8 kernel
+    only lets the kernel behind it start at entry."""
     cfg = wgrad_gemm.WgradConfig(
         2 * TILE, 256, 512, 2, 8, fp32_out, False, dependents_at_entry, mxfp8, TILE, 2 * TILE
     )
-    kernel = wgrad_gemm.build_kernel(cfg)
-    assert not kernel.use_pdl
-    assert kernel.launch_pdl_dependents_at_entry == dependents_at_entry
+    options = wgrad_gemm._pdl_options(cfg)
+    assert options["use_pdl"] == dependents_at_entry
+    assert (options.get("pdl_mode") == "trigger_then_wait_at_exit") == dependents_at_entry
+    stock = wgrad_gemm._pdl_options(cfg, stock=True)
+    assert not stock["use_pdl"]
+    assert stock["launch_pdl_dependents_at_entry"] == dependents_at_entry
 
 
 @requires_kernels

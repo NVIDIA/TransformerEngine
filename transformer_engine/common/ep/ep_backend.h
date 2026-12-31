@@ -92,6 +92,18 @@ class EPBackend {
                     NVTETensor grad_topk_weights, const EpSignal* combine_signal,
                     const NVTEEpLayerConfig& layer_cfg, cudaStream_t stream);
 
+  // dispatch_bwd in two calls on one stream: the return pushes grad and g_recv_topk_weights to the
+  // source ranks; the reduce sums them into grad_tokens and grad_topk_weights. NCCL EP rejects any
+  // other dispatch, combine or handle update on the group between them, and handle_mem stays intact.
+  void dispatch_bwd_return(NVTETensor handle_mem, const NVTETensor grad,
+                           const NVTECommWindow& grad_win, const NVTETensor g_recv_topk_weights,
+                           const NVTECommWindow& g_recv_topk_weights_win, int num_tokens,
+                           const EpSignal* combine_signal, const NVTEEpLayerConfig& layer_cfg,
+                           cudaStream_t stream);
+  void dispatch_bwd_reduce(NVTETensor handle_mem, NVTETensor grad_tokens,
+                           NVTETensor grad_topk_weights, const NVTEEpLayerConfig& layer_cfg,
+                           cudaStream_t stream);
+
   // dispatch_signal covers the rows of grad_expert_out.
   void combine_bwd(NVTETensor handle_mem, const NVTETensor grad, const NVTECommWindow& grad_win,
                    NVTETensor grad_expert_out, const NVTECommWindow& grad_expert_out_win,
@@ -148,6 +160,11 @@ class EPBackend {
   // Cap on concurrent fused-EP SMs and the combine reduce's reservation beside the GEMM.
   int ep_sm_count_{0};
   int combine_reserve_sms_{0};
+  // PDL state: the last forward dispatch was signaled, and NCCL EP runs unfused sync.
+  bool last_forward_signaled_{false};
+  bool unfused_sync_{false};
+  ncclEpPdl_t dispatch_pdl(bool signaled, bool forward);
+  ncclEpPdl_t combine_pdl(bool signaled, bool backward) const;
   std::atomic<bool> initialized_{false};
   std::mutex mutex_;
 
