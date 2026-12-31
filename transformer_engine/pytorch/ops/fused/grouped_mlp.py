@@ -550,6 +550,61 @@ def _can_quantize_with_dglu_amax(
     )
 
 
+@functools.lru_cache(maxsize=None)
+def _cudnn_frontend_dsrelu_supports(parameter: str) -> bool:
+    """Whether the cuDNN FE grouped GEMM dSReLU wrapper accepts ``parameter``."""
+    try:
+        from cudnn import (  # pylint: disable=import-outside-toplevel,no-name-in-module
+            grouped_gemm_dsrelu_wrapper_sm100,
+        )
+    except ImportError:
+        return False
+    try:
+        return parameter in inspect.signature(grouped_gemm_dsrelu_wrapper_sm100).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _fused_rht_col_matches_quantizer(quantizer: Quantizer) -> bool:
+    """Whether the dSReLU epilogue's column-wise RHT cast equals ``quantizer``'s.
+
+    The epilogue applies the quantizer's sign mask, a per-group E4M3 global scale from the
+    post-RHT amax and round to nearest; any other quantizer option changes the bytes.
+    """
+    return (
+        isinstance(quantizer, NVFP4Quantizer)
+        and quantizer.with_rht
+        and quantizer.with_post_rht_amax
+        and not quantizer.row_scaled_nvfp4
+        and not quantizer.nvfp4_use_4over6
+        and not quantizer.disable_second_level_scale
+        and not quantizer.stochastic_rounding
+        and not quantizer.with_2d_quantization
+        and _nvfp4_sf_dtype_override(quantizer) is None
+        and _nvfp4_scale_max(quantizer) == 448.0
+    )
+
+
+def _nvfp4_global_encode_scale(amax: torch.Tensor) -> torch.Tensor:
+    """Per-group NVFP4 global encode scale, as ``compute_global_encode_scaling_factor_FP4``."""
+    amax = amax.view(-1).to(dtype=torch.float32)
+    # A tensor numerator: ``scalar / tensor`` is ``reciprocal(tensor) * scalar``, which rounds
+    # twice and can land one ulp off the kernel's division, flipping NVFP4 codes.
+    scale = torch.clamp(
+        torch.full_like(amax, 6.0 * 448.0) / amax, max=torch.finfo(torch.float32).max
+    )
+    return torch.where((amax == 0) | (scale == 0), torch.ones_like(scale), scale)
+
+
+def _dsrelu_amax_as_dglu_amax(
+    amax: Optional[torch.Tensor], num_groups: int
+) -> Optional[torch.Tensor]:
+    """The dSReLU epilogue amax ``(num_groups, 1)`` in the ``(num_groups, 2)`` dGLU layout."""
+    if amax is None or amax.dtype != torch.float32 or amax.numel() != num_groups:
+        return None
+    return amax.reshape(num_groups, 1).expand(num_groups, 2).contiguous()
+
+
 @functools.lru_cache(maxsize=1)
 def _use_tmem_post_rht_amax() -> bool:
     """Whether the FC1 GLU+RHT+amax kernel should use TMEM post-RHT amax."""
@@ -2778,6 +2833,50 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         if self._pass_srelu_tanh_params:
             fc2_dactivation_kwargs.update(tanh_clamp_scale=self._cudnn_tanh_clamp_scale)
 
+        # The recomputed FC2 input is the FC2 wgrad operand only: cast it to column-wise
+        # NVFP4 in the dSReLU epilogue. The kernel's n must be whole 256-column clusters.
+        fc2_x_quantizer = fc2_ctx.input_quantizers[0] if use_nvfp4 else None
+        fuse_fc2_x_rht_col = (
+            use_nvfp4
+            and recompute_fc2_x_from_dsrelu
+            and self._cudnn_dact_func is None
+            and _cudnn_frontend_dsrelu_supports("generate_rht_amax")
+            and not use_dense_single_group
+            and not fc1_op.has_bias
+            and not _cudnn_unfused_gemm_disabled()
+            and fc2_x_post_rht_amax is not None
+            and fc2_x_post_rht_amax.numel() == num_groups
+            and fc2_weight_shape[1] % 256 == 0
+            and _fused_rht_col_matches_quantizer(fc2_x_quantizer)
+        )
+        fc1_dy_quantizer = fc1_ctx.grad_output_quantizers[0]
+        # The epilogue's post-RHT amax of dH1 uses the FC2 input's sign mask. When it applies,
+        # the FC1 grad output amaxes are exact and the separate amax pass is skipped.
+        use_exact_fc1_dy_amax = (
+            fuse_fc2_x_rht_col
+            and isinstance(fc1_dy_quantizer, NVFP4Quantizer)
+            and fc1_dy_quantizer.with_rht
+            and fc1_dy_quantizer.with_post_rht_amax
+            and not fc1_dy_quantizer.row_scaled_nvfp4
+            and fc1_dy_quantizer.rht_matrix_random_sign_mask_t
+            == fc2_x_quantizer.rht_matrix_random_sign_mask_t
+        )
+        # Otherwise NVTE_NVFP4_RECIPE_FC1_DY_AMAX_FROM_DGLU opts into the bound, as on the dGLU path.
+        if use_exact_fc1_dy_amax:
+            fc1_dy_amax_mode = "exact"
+        elif use_nvfp4 and self._cudnn_dact_func is None and _use_fc1_dy_amax_from_dglu():
+            fc1_dy_amax_mode = "bound"
+        else:
+            fc1_dy_amax_mode = ""
+        if fuse_fc2_x_rht_col:
+            fc2_dactivation_kwargs["rht_norm_const_tensor"] = _nvfp4_global_encode_scale(
+                fc2_x_post_rht_amax
+            )
+            fc2_dactivation_kwargs["rht_sign_mask"] = int(
+                fc2_x_quantizer.rht_matrix_random_sign_mask_t
+            )
+            fc2_dactivation_kwargs["generate_rht_amax"] = use_exact_fc1_dy_amax
+
         if fc2_op.single_grouped_weight:
             # Clone and swizzle scales for GEMM
             fc2_weight_for_gemm = grouped_fc2_weight.copy()
@@ -2900,7 +2999,27 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         if grad_scales is not None:
             grad_scales = grad_scales.view(-1)
 
-        if recompute_fc2_x_from_dsrelu:
+        if fuse_fc2_x_rht_col:
+            # Per group, the column-wise data is (features, tokens) with GEMM-swizzled
+            # scales, the layout the grouped quantizer writes.
+            fc2_x_quantizer.set_usage(rowwise=False, columnwise=True)
+            fc2_x_quantizer.optimize_for_gemm = True
+            grouped_fc2_x = GroupedTensor(
+                shape=(out_shape[0], fc2_weight_shape[1]),
+                dtype=dtype,
+                num_tensors=num_groups,
+                quantizer=fc2_x_quantizer,
+                data=None,
+                columnwise_data=fc2_dgrad_kernel_out["rht_col_tensor"].view(torch.uint8),
+                scale_inv=None,
+                columnwise_scale_inv=fc2_dgrad_kernel_out["sfrht_col_tensor"].view(torch.uint8),
+                amax=fc2_x_amax,
+                columnwise_amax=fc2_x_post_rht_amax.view(-1),
+                first_dims=split_sizes,
+                tensor_offsets=fc2_x_tensor_offsets,
+                with_gemm_swizzled_scales=True,
+            )
+        elif recompute_fc2_x_from_dsrelu:
             d_srelu_tensor = fc2_dgrad_kernel_out.get("d_srelu_tensor")
             if d_srelu_tensor is None:
                 raise RuntimeError(
@@ -3006,15 +3125,35 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
             )
             fc1_grad_output_quantizer.optimize_for_gemm = True
             dglu_amax = fc2_dgrad_kernel_out.get("amax_tensor")
-            if _use_fc1_dy_amax_from_dglu() and _can_quantize_with_dglu_amax(
+            fc1_dy_amaxes = None
+            if fc1_dy_amax_mode and _can_quantize_with_dglu_amax(
+                _dsrelu_amax_as_dglu_amax(dglu_amax, num_groups),
+                fc1_grad_output_quantizer,
+                num_groups,
+            ):
+                dsrelu_amax = _dsrelu_amax_as_dglu_amax(dglu_amax, num_groups)
+                if use_exact_fc1_dy_amax:
+                    # Exact rowwise amax from the epilogue (BF16-rounded) and the exact
+                    # post-RHT amax; -inf marks an empty group.
+                    fc1_dy_amaxes = (
+                        nvfp4_amax_from_dglu_amax(dsrelu_amax, num_groups, False)[0],
+                        fc2_dgrad_kernel_out["rht_amax_tensor"].view(-1).clamp(min=0.0),
+                    )
+                elif fc1_dy_amax_mode == "bound":
+                    fc1_dy_amaxes = nvfp4_amax_from_dglu_amax(
+                        dsrelu_amax, num_groups, fc1_grad_output_quantizer.with_rht
+                    )
+            elif _use_fc1_dy_amax_from_dglu() and _can_quantize_with_dglu_amax(
                 dglu_amax, fc1_grad_output_quantizer, num_groups
             ):
                 # The dGLU epilogue already reduced |dy| per expert. Reuse it as the exact
                 # rowwise amax and bound the post-RHT columnwise amax by it, skipping the
                 # separate grouped amax pass over dy.
-                fc1_dy_rowwise_amax, fc1_dy_columnwise_amax = nvfp4_amax_from_dglu_amax(
+                fc1_dy_amaxes = nvfp4_amax_from_dglu_amax(
                     dglu_amax, num_groups, fc1_grad_output_quantizer.with_rht
                 )
+            if fc1_dy_amaxes is not None:
+                fc1_dy_rowwise_amax, fc1_dy_columnwise_amax = fc1_dy_amaxes
                 grouped_fc1_dy = _group_quantize_with_amax_for_grouped_mlp(
                     fc1_dy_bf16,
                     fc1_grad_output_quantizer,
