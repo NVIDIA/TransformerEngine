@@ -219,6 +219,28 @@ def test_uninterleaved_glu_ue5m3_feature_detection(monkeypatch, missing):
     assert not grouped_mlp_module._cudnn_frontend_supports_gate_then_up("nvfp4", "e5m3")
 
 
+@pytest.mark.parametrize("has_parameter", (True, False))
+def test_dsrelu_fused_rht_col_feature_detection(monkeypatch, has_parameter) -> None:
+    """The fused column-wise RHT cast is enabled by the dSReLU wrapper's signature alone."""
+
+    def wrapper(*, rht_norm_const_tensor=None, rht_sign_mask=0):
+        pass
+
+    def new_wrapper(*, rht_norm_const_tensor=None, rht_sign_mask=0, generate_rht_amax=False):
+        pass
+
+    fake_cudnn = types.ModuleType("cudnn")
+    fake_cudnn.grouped_gemm_dsrelu_wrapper_sm100 = new_wrapper if has_parameter else wrapper
+    monkeypatch.setitem(sys.modules, "cudnn", fake_cudnn)
+    grouped_mlp_module._cudnn_frontend_dsrelu_supports.cache_clear()
+    try:
+        assert grouped_mlp_module._cudnn_frontend_dsrelu_supports("generate_rht_amax") == (
+            has_parameter
+        )
+    finally:
+        grouped_mlp_module._cudnn_frontend_dsrelu_supports.cache_clear()
+
+
 @pytest.fixture
 def traced_cudnn_grouped_glu_wrappers(monkeypatch):
     """Trace real cuDNN grouped GLU wrappers while preserving their execution."""
@@ -3483,6 +3505,84 @@ class TestGroupedMLPFusedOp:
             assert_close_rms(
                 on["fc2_dw"], off["fc2_dw"], rtol=self._RECOMPUTE_FC2_WGRAD_RMS_TOL[quantization]
             )
+
+    @pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)
+    @pytest.mark.parametrize("mode", ("fused", "mutant"))
+    def test_grouped_mlp_dsrelu_fused_rht_col(
+        self,
+        monkeypatch,
+        mode: str,
+        *,
+        dtype: torch.dtype = torch.bfloat16,
+        device: torch.device = "cuda",
+        group_size: int = 4,
+        hidden_size: int = 256,
+    ) -> None:
+        """The dSReLU epilogue's column-wise RHT cast and exact amax match the separate passes.
+
+        The reference hides the new dSReLU parameters, as an older cuDNN frontend would, so
+        TE quantizes the recomputed FC2 input and measures the FC1 grad output amax itself.
+        Gradients match bitwise. The mutant flips one RHT sign bit in the fused calls and
+        must change FC2's weight gradient.
+        """
+        if not te.ops.fused.GroupedMLP_CuTeGEMMUnary.is_supported():
+            pytest.skip("Fused grouped MLP is not supported on this system")
+        if not grouped_mlp_module._cudnn_frontend_dsrelu_supports("generate_rht_amax"):
+            pytest.skip("cuDNN frontend does not fuse the column-wise RHT cast into dSReLU")
+        import cudnn  # pylint: disable=import-outside-toplevel
+
+        orig = cudnn.grouped_gemm_dsrelu_wrapper_sm100
+        calls = {"fused": 0, "unfused": 0, "exact_amax": 0}
+
+        @functools.wraps(orig)
+        def spy(*args, **kwargs):
+            if kwargs.get("rht_norm_const_tensor") is None:
+                calls["unfused"] += 1
+            else:
+                calls["fused"] += 1
+                calls["exact_amax"] += int(bool(kwargs.get("generate_rht_amax")))
+                if mode == "mutant":
+                    kwargs["rht_sign_mask"] = int(kwargs["rht_sign_mask"]) ^ 0x1
+            return orig(*args, **kwargs)
+
+        spy.__dict__.update(orig.__dict__)
+        split_sizes = torch.tensor(
+            [256 * (i + 1) for i in range(group_size)], dtype=torch.int64, device=device
+        )
+        common = dict(
+            activation="scaled_srelu",
+            activation_recompute_in_mlp=True,
+            quantization="nvfp4_rht",
+            split_sizes=split_sizes,
+            group_size=group_size,
+            hidden_size=hidden_size,
+            dtype=dtype,
+            device=device,
+        )
+        dactivation_kernel = te.ops.fused.GroupedMLP_CuTeGEMMUnary.grouped_gemm_dactivation_kernel
+        monkeypatch.setattr(cudnn, "grouped_gemm_dsrelu_wrapper_sm100", spy)
+        dactivation_kernel.cache_clear()
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    grouped_mlp_module, "_cudnn_frontend_dsrelu_supports", lambda parameter: False
+                )
+                ref = self._run_recompute_case(**common)
+            assert calls == {"fused": 0, "unfused": 1, "exact_amax": 0}, calls
+            test = self._run_recompute_case(**common)
+        finally:
+            monkeypatch.setattr(cudnn, "grouped_gemm_dsrelu_wrapper_sm100", orig)
+            dactivation_kernel.cache_clear()
+        assert calls == {"fused": 1, "unfused": 1, "exact_amax": 1}, calls
+
+        for name in ("y", "dx", "dprobs"):
+            torch.testing.assert_close(test[name], ref[name], rtol=0, atol=0)
+        if mode == "fused":
+            for name in ("fc1_dw", "fc2_dw"):
+                torch.testing.assert_close(test[name], ref[name], rtol=0, atol=0)
+        else:
+            # The sign mask also feeds the exact post-RHT amax of the FC1 grad output.
+            assert not torch.equal(test["fc2_dw"], ref["fc2_dw"])
 
     @pytest.mark.parametrize("quantization", ("mxfp8", "nvfp4_rht"))
     def test_grouped_mlp_caller_buffers(
