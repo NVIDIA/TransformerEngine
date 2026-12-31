@@ -43,6 +43,10 @@ ncclResult_t dispatch(ncclEpHandle_t handle, const ncclEpDispatchInputs_t* input
 ncclResult_t combine(ncclEpHandle_t handle, const ncclEpCombineInputs_t* inputs,
                      const ncclEpCombineOutputs_t* outputs, const ncclEpCombineConfig_t* config,
                      cudaStream_t stream);
+ncclResult_t combine_return(ncclEpHandle_t handle, const ncclEpCombineInputs_t* inputs,
+                            const ncclEpCombineConfig_t* config, cudaStream_t stream);
+ncclResult_t combine_reduce(ncclEpHandle_t handle, const ncclEpCombineOutputs_t* outputs,
+                            const ncclEpCombineConfig_t* config, cudaStream_t stream);
 
 }  // namespace nccl_ep
 

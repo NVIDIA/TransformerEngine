@@ -324,6 +324,18 @@ ncclResult_t combine(ncclEpHandle_t handle, const ncclEpCombineInputs_t* inputs,
   return call_symbol<&ncclEpCombine>("ncclEpCombine", handle, inputs, outputs, config, stream);
 }
 
+ncclResult_t combine_return(ncclEpHandle_t handle, const ncclEpCombineInputs_t* inputs,
+                            const ncclEpCombineConfig_t* config, cudaStream_t stream) {
+  return call_symbol<&ncclEpCombineReturn>("ncclEpCombineReturn", handle, inputs, nullptr, config,
+                                           stream);
+}
+
+ncclResult_t combine_reduce(ncclEpHandle_t handle, const ncclEpCombineOutputs_t* outputs,
+                            const ncclEpCombineConfig_t* config, cudaStream_t stream) {
+  return call_symbol<&ncclEpCombineReduce>("ncclEpCombineReduce", handle, nullptr, outputs, config,
+                                           stream);
+}
+
 }  // namespace nccl_ep
 }  // namespace ep
 }  // namespace transformer_engine

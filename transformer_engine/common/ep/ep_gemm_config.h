@@ -265,7 +265,7 @@ struct EpWgradConfig {
   int num_clusters;              // persistent clusters
   bool fp32_out;                 // FP32 instead of BF16 weight gradient
   bool accumulate;               // add to the weight gradient instead of writing it
-  bool dependents_at_entry;      // let the kernel behind it start at entry
+  bool dependents_at_entry;      // overlap the kernel before it; the kernel behind starts at entry
   NVTEScalingMode scaling_mode;  // operand scaling: delayed for BF16, MXFP8 1D for MXFP8
   size_t token_alignment;        // rows per expert slab are a multiple of it
   size_t routed_tokens;          // rows a rank receives at capacity under uniform routing, unpadded

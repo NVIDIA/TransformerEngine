@@ -421,6 +421,7 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
                clusters, " clusters of ", kClusterSize, " SMs at once, expected ",
                device_sms / static_cast<int>(kClusterSize));
   }
+  unfused_sync_ = transformer_engine::getenv<bool>("NCCL_EP_HT_UNFUSED_SYNC");
   const auto inherit = [](int num_sms, int fallback) { return num_sms > 0 ? num_sms : fallback; };
   group_config_.dispatch_bwd_num_sms =
       inherit(group_config.dispatch_bwd_num_sms, group_config.dispatch_fwd_num_sms);
@@ -713,6 +714,7 @@ void EPBackend::issue_dispatch_locked(
   dispatch_cfg.pass_direction = is_forward ? NCCL_EP_FWD_PASS : NCCL_EP_BWD_PASS;
   // Block-scaled payloads forward the per-token scale-inverse; select the matching recipe.
   dispatch_cfg.quant_recipe = is_scaled ? NCCL_EP_DISP_QUANT_FWD : NCCL_EP_DISP_QUANT_NONE;
+  dispatch_cfg.pdl = dispatch_pdl(dispatch_signal != nullptr, is_forward);
 
   // Count mode: wire the caller's per-expert counts and the scalar pre-drop recv total so the
   // fused dispatch writes them (the count scan is fused into the dispatch). NULL leaves
@@ -803,6 +805,21 @@ void EPBackend::prepare_and_dispatch(
                         dispatch_signal, stream);
 }
 
+// A signaled dispatch starts beside the kernel before it and lets its consumer start early. An
+// unsignaled backward one does when the last forward dispatch was signaled. Holds mutex_.
+ncclEpPdl_t EPBackend::dispatch_pdl(bool signaled, bool forward) {
+  const bool pdl = signaled || (!forward && last_forward_signaled_ && !unfused_sync_);
+  if (forward) last_forward_signaled_ = signaled;
+  return pdl ? NCCL_EP_PDL_WAIT_AT_ENTRY : NCCL_EP_PDL_OFF;
+}
+
+// A signaled combine ends after the kernel before it and lets its consumer start early. An
+// unsignaled backward one does when the last forward dispatch was signaled. Holds mutex_.
+ncclEpPdl_t EPBackend::combine_pdl(bool signaled, bool backward) const {
+  const bool pdl = signaled || (backward && last_forward_signaled_ && !unfused_sync_);
+  return pdl ? NCCL_EP_PDL_WAIT_AT_EXIT : NCCL_EP_PDL_OFF;
+}
+
 void EPBackend::combine(NVTETensor handle_mem, const NVTETensor expert_out,
                         const NVTECommWindow& expert_out_win, NVTETensor result,
                         const EpSignal* combine_signal, const NVTEEpLayerConfig& layer_cfg,
@@ -826,14 +843,17 @@ void EPBackend::combine(NVTETensor handle_mem, const NVTETensor expert_out,
   ncclEpCombineOutputs_t out_struct = NCCL_EP_COMBINE_OUTPUTS_INIT;
   out_struct.tokens = &nccl_result_out;
 
+  ncclEpCombineConfig_t cfg = NCCL_EP_COMBINE_CONFIG_INIT;
+
   std::lock_guard<std::mutex> lock(mutex_);
   NVTE_CHECK(initialized_, "EPBackend not initialized");
+  cfg.pdl = combine_pdl(combine_signal != nullptr, /*backward=*/false);
   check_token_width(expert_out, "expert_out", group_config_.max_token_dtype);
   check_token_width(result, "result", group_config_.max_token_dtype);
   ncclEpHandle_t h =
       import_handle_locked(hm_ptr, nvte_tensor_size_bytes(handle_mem), num_tokens, layer_cfg);
   ScopedHandle guard(h);
-  check_signaled_call(nccl_ep::combine(h, &in_struct, &out_struct, /*config=*/nullptr, stream),
+  check_signaled_call(nccl_ep::combine(h, &in_struct, &out_struct, &cfg, stream),
                       combine_signal != nullptr, "combine");
 }
 
@@ -877,6 +897,7 @@ void EPBackend::dispatch_bwd(NVTETensor handle_mem, const NVTETensor grad,
 
   std::lock_guard<std::mutex> lock(mutex_);
   NVTE_CHECK(initialized_, "EPBackend not initialized");
+  cfg.pdl = combine_pdl(combine_signal != nullptr, /*backward=*/true);
   check_token_width(grad, "grad", group_config_.max_token_dtype);
   check_token_width(grad_tokens, "grad_tokens", group_config_.max_token_dtype);
   ncclEpHandle_t h =
@@ -884,6 +905,75 @@ void EPBackend::dispatch_bwd(NVTETensor handle_mem, const NVTETensor grad,
   ScopedHandle guard(h);
   check_signaled_call(nccl_ep::combine(h, &in_struct, &out_struct, &cfg, stream),
                       combine_signal != nullptr, "dispatch backward");
+}
+
+void EPBackend::dispatch_bwd_return(NVTETensor handle_mem, const NVTETensor grad,
+                                    const NVTECommWindow& grad_win,
+                                    const NVTETensor g_recv_topk_weights,
+                                    const NVTECommWindow& g_recv_topk_weights_win, int num_tokens,
+                                    const EpSignal* combine_signal,
+                                    const NVTEEpLayerConfig& layer_cfg, cudaStream_t stream) {
+  void* hm_ptr = handle_mem_ptr(handle_mem);
+  NVTE_CHECK(combine_signal != nullptr, "the dispatch backward return needs a combine signal");
+  NVTE_CHECK(nvte_tensor_shape(grad).ndim == 2, "grad must be 2D [recv_capacity, hidden_dim]");
+  NVTE_CHECK(nvte_tensor_shape(g_recv_topk_weights).ndim == 1,
+             "g_recv_topk_weights must be 1D [recv_capacity]; caller must flatten leading dims");
+
+  NVTEShape grad_shape, g_recv_w_shape;
+  ncclEpTensor_t nccl_tok_in = make_nccl_ep_tensor(grad, grad_shape, grad_win);
+  ncclEpTensor_t nccl_w_in =
+      make_nccl_ep_tensor(g_recv_topk_weights, g_recv_w_shape, g_recv_topk_weights_win);
+
+  ncclEpCombineInputs_t in_struct = NCCL_EP_COMBINE_INPUTS_INIT;
+  in_struct.tokens = &nccl_tok_in;
+  in_struct.topk_weights = &nccl_w_in;
+
+  SignalDesc combine_signal_desc;
+  in_struct.combine_signal =
+      combine_signal_desc.attach(combine_signal, /*row_tiles=*/false, "combine");
+
+  ncclEpCombineConfig_t cfg = NCCL_EP_COMBINE_CONFIG_INIT;
+  cfg.pass_direction = NCCL_EP_BWD_PASS;
+  // Starts beside the dgrad GEMM and ends after it.
+  cfg.pdl = NCCL_EP_PDL_WAIT_AT_EXIT;
+
+  std::lock_guard<std::mutex> lock(mutex_);
+  NVTE_CHECK(initialized_, "EPBackend not initialized");
+  check_token_width(grad, "grad", group_config_.max_token_dtype);
+  ncclEpHandle_t h =
+      import_handle_locked(hm_ptr, nvte_tensor_size_bytes(handle_mem), num_tokens, layer_cfg);
+  ScopedHandle guard(h);
+  check_signaled_call(nccl_ep::combine_return(h, &in_struct, &cfg, stream),
+                      combine_signal != nullptr, "dispatch backward return");
+}
+
+void EPBackend::dispatch_bwd_reduce(NVTETensor handle_mem, NVTETensor grad_tokens,
+                                    NVTETensor grad_topk_weights,
+                                    const NVTEEpLayerConfig& layer_cfg, cudaStream_t stream) {
+  void* hm_ptr = handle_mem_ptr(handle_mem);
+  NVTE_CHECK(nvte_tensor_shape(grad_tokens).ndim == 2, "grad_tokens must be 2D [T, hidden_dim]");
+  NVTE_CHECK(nvte_tensor_shape(grad_topk_weights).ndim == 2,
+             "grad_topk_weights must be 2D [T, top_k]");
+
+  NVTEShape grad_tokens_shape, grad_w_shape;
+  ncclEpTensor_t nccl_tok_out = make_nccl_ep_tensor(grad_tokens, grad_tokens_shape);
+  ncclEpTensor_t nccl_w_out = make_nccl_ep_tensor(grad_topk_weights, grad_w_shape);
+
+  ncclEpCombineOutputs_t out_struct = NCCL_EP_COMBINE_OUTPUTS_INIT;
+  out_struct.tokens = &nccl_tok_out;
+  out_struct.topk_weights = &nccl_w_out;
+
+  const int num_tokens = static_cast<int>(nvte_tensor_shape(grad_tokens).data[0]);
+  std::lock_guard<std::mutex> lock(mutex_);
+  NVTE_CHECK(initialized_, "EPBackend not initialized");
+  check_token_width(grad_tokens, "grad_tokens", group_config_.max_token_dtype);
+  ncclEpHandle_t h =
+      import_handle_locked(hm_ptr, nvte_tensor_size_bytes(handle_mem), num_tokens, layer_cfg);
+  ScopedHandle guard(h);
+  ncclEpCombineConfig_t cfg = NCCL_EP_COMBINE_CONFIG_INIT;
+  // Ends after the weight gradient.
+  cfg.pdl = NCCL_EP_PDL_WAIT_AT_EXIT;
+  NVTE_CHECK_NCCL(nccl_ep::combine_reduce(h, &out_struct, &cfg, stream));
 }
 
 void EPBackend::combine_bwd(NVTETensor handle_mem, const NVTETensor grad,

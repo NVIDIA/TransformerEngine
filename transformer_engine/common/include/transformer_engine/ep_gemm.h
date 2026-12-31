@@ -16,8 +16,8 @@
  *      it (head), then a tail joins on the SMs the dispatch frees. A weight gradient runs once the
  *      GEMM completes.
  *    - Combine side: the GEMM leads and publishes hidden-column chunks; once chunk 0 is ready,
- *      the combine pushes each chunk beside the remaining GEMM chunks. With a weight gradient,
- *      the FC1 backward combine instead overlaps the weight gradient.
+ *      the combine pushes each chunk beside the remaining GEMM chunks. The FC1 backward weight
+ *      gradient also overlaps its combine.
  *    - Each backward call overlaps the reverse of its forward's transfer: the FC2 backward with a
  *      dispatch backward, the FC1 backward with a combine backward.
  *
@@ -247,16 +247,13 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
  *  The backward combine returns grad_recv_tokens as grad_tokens and grad_recv_topk_weights as
  *  grad_topk_weights to the source ranks.
  *
- *  Schedule with weight_grad (time --->; MXFP8 requants wgrad_input first; the combine runs on
- *  combine_bwd_num_sms SMs after FC1 dgrad and overlaps FC1 wgrad):
- *      FC1 dgrad |--- all SMs ---|
- *      combine   |               |--- grad_tokens, grad_topk_weights ---|
- *      FC1 wgrad |               |--- other SMs ------------------------|
- *
- *  Schedule without weight_grad (time --->; FC1 dgrad publishes hidden-column chunks; the combine
- *  pushes each on combine_bwd_num_sms SMs once ready):
- *      FC1 dgrad |--- chunk 0 (other SMs) ---|--- other SMs -------------------|
- *      combine   |                           |--- grad_tokens, grad_topk_weights ---|
+ *  Schedule (time --->; MXFP8 requants wgrad_input first; FC1 dgrad publishes hidden-column
+ *  chunks; the return pushes each on combine_bwd_num_sms SMs once ready; FC1 wgrad, if any,
+ *  overlaps the return and the reduce ends after it):
+ *      FC1 dgrad |--- chunk 0 (other SMs) ---|--- other SMs ---|
+ *      return    |                           |--- push grad_tokens, grad_topk_weights ---|
+ *      FC1 wgrad |                                 |--- other SMs ---|
+ *      reduce    |                                              |--- sum ---|
  *
  *  \param[in,out] handle_mem            uint8 routing-state buffer.
  *  \param[in]     grad_gemm_out          [recv_capacity, 2 * ffn_dim] from

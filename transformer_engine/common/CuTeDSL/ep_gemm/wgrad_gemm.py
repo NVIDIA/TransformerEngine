@@ -14,8 +14,10 @@ Operands:
   ``counter`` [1] int32, stream.
 
 Schedule: a persistent grid that claims output tiles from ``counter`` (in ``workspace``). It is a
-plain launch that starts once the kernel before it completes and, with ``dependents_at_entry``,
-lets the kernel behind it start at entry.
+plain launch that starts once the kernel before it completes. With ``dependents_at_entry`` it
+starts beside the kernel before it and ends after it; that kernel must not write its inputs and
+triggers only after the kernels before it complete. The kernel behind it starts at entry. The stock
+MXFP8 kernel only lets the kernel behind it start at entry.
 """
 
 import functools
@@ -107,6 +109,14 @@ def _global_descriptor_kernel(cfg: WgradConfig):
     return dense
 
 
+def _pdl_options(cfg: WgradConfig, stock: bool = False) -> dict:
+    """PDL options of the launch. With ``dependents_at_entry`` the launch overlaps the kernel before
+    it and ends after it; the stock MXFP8 kernel only lets the kernel behind it start at entry."""
+    if cfg.dependents_at_entry and not stock:
+        return {"use_pdl": True, "pdl_mode": "trigger_then_wait_at_exit"}
+    return {"use_pdl": False, "launch_pdl_dependents_at_entry": cfg.dependents_at_entry}
+
+
 def build_kernel(cfg: WgradConfig):
     """Weight-gradient kernel for ``cfg``. Persistent clusters claim output tiles from an atomic
     counter in the workspace. An MXFP8 weight gradient written in BF16 reads A, B and the scales
@@ -119,8 +129,6 @@ def build_kernel(cfg: WgradConfig):
         "accumulate_on_output": cfg.accumulate,
         "expert_cnt": cfg.num_experts,
         "atomic_counter_claim": True,
-        "use_pdl": False,
-        "launch_pdl_dependents_at_entry": cfg.dependents_at_entry,
     }
     if cfg.mxfp8:
         stock, _, _, moe_utils = _mxfp8_kernels()
@@ -130,6 +138,7 @@ def build_kernel(cfg: WgradConfig):
         elif hasattr(cls, "a_stages_for"):
             # The A-reuse kernel sizes its A ring to the average padded expert.
             common["a_stages"] = cls.a_stages_for(_padded_tokens(cfg), cfg.num_experts)
+        common.update(_pdl_options(cfg, cls is stock))
         return cls(
             sf_vec_size=SF_VEC_SIZE,
             weight_mode=moe_utils.MoEWeightMode.DENSE,
@@ -140,14 +149,14 @@ def build_kernel(cfg: WgradConfig):
         return kernel_class("wgrad_wide_bf16")(
             expert_cnt=cfg.num_experts,
             atomic_counter_claim=True,
-            use_pdl=False,
-            launch_pdl_dependents_at_entry=cfg.dependents_at_entry,
+            **_pdl_options(cfg),
         )
     moe_utils = fe_module("moe_utils")
     return kernel_class("wgrad_bf16")(
         weight_mode=moe_utils.MoEWeightMode.DENSE,
         input_order=moe_utils.WGradInputOrder.Tensor2D,
         **common,
+        **_pdl_options(cfg),
     )
 
 
