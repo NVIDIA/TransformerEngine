@@ -42,6 +42,10 @@ class AddExtraInput(BasicOperation):
         super().__init__()
         self._in_place = in_place
 
+    def compile_unsupported_reason(self, mode: str) -> Optional[str]:
+        del mode
+        return f"{self.__class__.__name__} with in_place=True" if self._in_place else None
+
     def op_forward(self, *args, **kwargs) -> None:
         raise RuntimeError(
             f"{self.__class__.__name__} operation has "
@@ -67,7 +71,9 @@ class AddExtraInput(BasicOperation):
         prev_op_grad_output_quantizer: Optional[Quantizer],
         next_op_input_quantizer: Optional[Quantizer],
         basic_op_kwargs: list[dict[str, Any]],
+        use_custom_ops: bool = False,
     ) -> tuple[torch.Tensor, Sequence[Sequence[torch.Tensor]]]:
+        del use_custom_ops
         extra_input = basic_op_extra_inputs[0][0]
         if self._in_place:
             extra_input = extra_input.detach()
@@ -83,9 +89,11 @@ class AddExtraInput(BasicOperation):
         grad_output: torch.Tensor,
         *,
         basic_op_grad_extra_outputs: list[tuple[torch.Tensor, ...]],
+        use_custom_ops: bool = False,
     ) -> tuple[
         torch.Tensor,
         Iterable[Iterable[Optional[torch.Tensor]]],
         Iterable[Iterable[Optional[torch.Tensor]]],
     ]:
+        del use_custom_ops
         return grad_output, [()], [(grad_output,)]

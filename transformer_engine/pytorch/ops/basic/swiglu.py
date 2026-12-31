@@ -456,11 +456,12 @@ class _ScaledGLU(BasicOperation):
                 mark_activation_offload(input_)
             ctx.input_requires_grad = True
             ctx.extra_input_dtype = extra_input_dtype
-            ctx.extra_input_requires_grad = extra_input.requires_grad
+            if ctx.extra_inputs_requires_grad is None:
+                ctx.extra_inputs_requires_grad = (extra_input.requires_grad,)
             ctx.dtype = dtype
             ctx.save_for_backward(
                 input_,
-                scales if ctx.input_requires_grad or ctx.extra_input_requires_grad else None,
+                scales if ctx.input_requires_grad or ctx.extra_inputs_requires_grad[0] else None,
             )
 
         return out, [()]
@@ -493,7 +494,7 @@ class _ScaledGLU(BasicOperation):
             grad_output,
             input_,
             scales,
-            compute_scale_grad=ctx.extra_input_requires_grad,
+            compute_scale_grad=bool(ctx.extra_inputs_requires_grad[0]),
         )
         if not ctx.input_requires_grad:
             grad_input = None
