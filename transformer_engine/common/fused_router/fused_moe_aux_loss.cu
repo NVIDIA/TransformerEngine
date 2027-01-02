@@ -68,11 +68,13 @@ inline int select_aux_loss_fwd_grid_size(int num_rows, int num_cols, int kVec) {
 // expert counts stream 128-bit coalesced loads over strided CTA row partitions.
 template <bool kGraphSafe, typename DataType, typename IndexType, int kVec>
 __global__ void __launch_bounds__(kAuxLossFwdThreads)
-    fused_moe_aux_loss_forward_vec_kernel(
-        const DataType* __restrict__ probs, const IndexType* __restrict__ tokens_per_expert,
-        int total_num_tokens, const int64_t* __restrict__ total_num_tokens_ptr, int num_experts,
-        int num_rows, int num_cols, int topk, float coeff, float* __restrict__ Coeff_buf,
-        float* __restrict__ partial_sums, int col_threads) {
+    fused_moe_aux_loss_forward_vec_kernel(const DataType* __restrict__ probs,
+                                          const IndexType* __restrict__ tokens_per_expert,
+                                          int total_num_tokens,
+                                          const int64_t* __restrict__ total_num_tokens_ptr,
+                                          int num_experts, int num_rows, int num_cols, int topk,
+                                          float coeff, float* __restrict__ Coeff_buf,
+                                          float* __restrict__ partial_sums, int col_threads) {
   const int tid = static_cast<int>(threadIdx.x);
   const int row_threads = kAuxLossFwdThreads / col_threads;
   const int active_threads = row_threads * col_threads;
@@ -235,9 +237,8 @@ void fused_moe_aux_loss_forward_kernel_launcher(const DataType* probs,
   const int col_threads = select_aux_loss_col_threads(num_cols / kVec);
 
   // The forward kernel scales each partial sum by C_coeff before the final reduction.
-  const float C_coeff =
-      (static_cast<float>(num_experts) * coeff) / static_cast<float>(topk) /
-      static_cast<float>(total_num_tokens) / static_cast<float>(total_num_tokens);
+  const float C_coeff = (static_cast<float>(num_experts) * coeff) / static_cast<float>(topk) /
+                        static_cast<float>(total_num_tokens) / static_cast<float>(total_num_tokens);
 
   auto launch_vec = [&](auto vec_tag) {
     constexpr int kV = decltype(vec_tag)::value;
@@ -367,9 +368,9 @@ __global__ void __launch_bounds__(kAuxLossBwdThreads)
       (static_cast<int64_t>(num_rows) + static_cast<int64_t>(gridDim.x) - 1) /
       static_cast<int64_t>(gridDim.x);
   const int64_t row_begin = static_cast<int64_t>(blockIdx.x) * rows_per_cta;
-  const int64_t row_end =
-      (row_begin + rows_per_cta < static_cast<int64_t>(num_rows)) ? (row_begin + rows_per_cta)
-                                                                  : static_cast<int64_t>(num_rows);
+  const int64_t row_end = (row_begin + rows_per_cta < static_cast<int64_t>(num_rows))
+                              ? (row_begin + rows_per_cta)
+                              : static_cast<int64_t>(num_rows);
   if (row_begin >= row_end) return;
 
   if constexpr (kVec == 0) {
@@ -447,7 +448,8 @@ void fused_moe_aux_loss_backward_kernel_launcher(const float* Const_buf,
         (kV == 0)
             ? DIVUP(static_cast<size_t>(num_rows) / 8 + 1, static_cast<size_t>(kAuxLossBwdThreads))
             : DIVUP(static_cast<size_t>(num_rows), static_cast<size_t>(kAuxLossBwdWarps));
-    const int grid_size = static_cast<int>(std::max<size_t>(1, std::min(blocks_needed, max_blocks)));
+    const int grid_size =
+        static_cast<int>(std::max<size_t>(1, std::min(blocks_needed, max_blocks)));
     fused_moe_aux_loss_backward_vec_kernel<DataType, IndexType, kV>
         <<<grid_size, kAuxLossBwdThreads, 0, stream>>>(Const_buf, tokens_per_expert, num_rows,
                                                        num_cols, grad_aux_loss, grad_probs);
