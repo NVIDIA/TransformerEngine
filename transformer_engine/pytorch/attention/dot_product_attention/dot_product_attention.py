@@ -2537,6 +2537,12 @@ class DotProductAttention(TransformerEngineBaseModule):
                     )
                 _validate_thd_policy_sequence_ids(thd_mask_policies, batch_size)
 
+            # KV caching uses cross attention, but only for the calls with a cache.
+            attention_type = self.attention_type if inference_params is None else "cross"
+            for backend in (self.flash_attention, self.fused_attention, self.unfused_attention):
+                if backend.attention_type != attention_type:
+                    backend.attention_type = attention_type
+
             # update KV cache and retrieve saved tokens from cache for inference
             if inference_params is not None:
                 assert self.layer_number is not None, "Layer number must be set!"
@@ -2548,12 +2554,6 @@ class DotProductAttention(TransformerEngineBaseModule):
                     attn_mask_type = attn_mask_type + "_bottom_right"
                     # since attention mask is changed, set `bottom_right_diagonal` to True
                     bottom_right_diagonal = True
-
-                if self.attention_type != "cross":
-                    self.fast_setattr("attention_type", "cross")
-                    self.flash_attention.attention_type = self.attention_type
-                    self.fused_attention.attention_type = self.attention_type
-                    self.unfused_attention.attention_type = self.attention_type
 
                 query_layer, key_layer, value_layer = [
                     x.contiguous() if not x.is_contiguous() else x
