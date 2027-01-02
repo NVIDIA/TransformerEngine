@@ -437,8 +437,8 @@ __device__ __forceinline__ void eval_gated_act_and_grad_impl(
 
 __device__ __forceinline__ void eval_gated_act_and_grad_impl(
     fp32 (*act)(const fp32, const ClampedSwiGLUParam &),
-    fp32 (*dact)(const fp32, const ClampedSwiGLUParam &), const fp32 x,
-    const ClampedSwiGLUParam &p, fp32 &act_out, fp32 &dact_out) {
+    fp32 (*dact)(const fp32, const ClampedSwiGLUParam &), const fp32 x, const ClampedSwiGLUParam &p,
+    fp32 &act_out, fp32 &dact_out) {
   if (act == &clamped_silu<fp32, fp32> && dact == &clamped_dsilu<fp32, fp32>) {
     const fp32 cx = fminf(p.limit, x);
     const fp32 ax = p.alpha * cx;
@@ -488,8 +488,8 @@ __device__ __forceinline__ void eval_gated_act_and_grad(const ComputeType x, con
 template <int nvec, typename ComputeType, typename Param,
           ComputeType (*Activation)(const ComputeType, const Param &), typename InAcc0,
           typename InAcc1, typename OutAcc>
-__device__ __forceinline__ void eval_gated_act_vec(const InAcc0 &in0, const InAcc1 &in1, OutAcc &out,
-                                                   const Param &p, const ComputeType s,
+__device__ __forceinline__ void eval_gated_act_vec(const InAcc0 &in0, const InAcc1 &in1,
+                                                   OutAcc &out, const Param &p, const ComputeType s,
                                                    const bool requires_amax, ComputeType &max) {
   using OutputType = typename std::decay<decltype(out.separate()[0])>::type;
 #pragma unroll
@@ -621,10 +621,12 @@ template <int nvec, typename ComputeType, typename Param,
           ComputeType (*Activation)(const ComputeType, const Param &),
           ComputeType (*Dactivation)(const ComputeType, const Param &), typename GradAcc,
           typename InAcc0, typename InAcc1, typename OutAcc0, typename OutAcc1>
-__device__ __forceinline__ void eval_dgated_act_vec(
-    const GradAcc &grad_store, const InAcc0 &input_store0, const InAcc1 &input_store1,
-    OutAcc0 &storer0, OutAcc1 &storer1, const Param &p, const ComputeType s,
-    const bool requires_amax, ComputeType &max) {
+__device__ __forceinline__ void eval_dgated_act_vec(const GradAcc &grad_store,
+                                                    const InAcc0 &input_store0,
+                                                    const InAcc1 &input_store1, OutAcc0 &storer0,
+                                                    OutAcc1 &storer1, const Param &p,
+                                                    const ComputeType s, const bool requires_amax,
+                                                    ComputeType &max) {
   using OutputType = typename std::decay<decltype(storer0.separate()[0])>::type;
 #pragma unroll
   for (int i = 0; i < nvec; ++i) {
