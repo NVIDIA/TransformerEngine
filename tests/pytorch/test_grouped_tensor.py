@@ -397,6 +397,42 @@ def _assert_mxfp8_matches_reference(actual, expected, *, context: str) -> None:
     )
 
 
+def _assert_grouped_dbias_close(dbias: torch.Tensor, inputs: List[torch.Tensor]) -> None:
+    """Check grouped quantization's BF16 bias gradient against an independent sum.
+
+    A separate per-tensor FP32 reduction can add the same inputs in a different
+    order and round to the adjacent BF16 value near a midpoint. Use an FP64
+    reference and a bound on FP32 roundoff to accept only reachable BF16 results
+    for the original random gradients.
+    """
+    reference = torch.stack([t.sum(dim=0, dtype=torch.float64) for t in inputs])
+    magnitude = torch.stack([t.abs().sum(dim=0, dtype=torch.float64) for t in inputs])
+    assert dbias.shape == reference.shape
+    assert dbias.dtype == inputs[0].dtype
+
+    # Use one FP32 addition per row as an upper bound, independent of reduction order.
+    # The absolute summation error is bounded by gamma_n * sum(abs(x)).
+    rows = reference.new_tensor([t.size(0) for t in inputs]).unsqueeze(1)
+    nu = rows * (torch.finfo(torch.float32).eps / 2)
+    error = magnitude * (nu / (1 - nu))
+
+    # Round both endpoints inward to representable FP32 values before the BF16 cast.
+    lower, upper = reference - error, reference + error
+    lower_fp32, upper_fp32 = lower.float(), upper.float()
+    lower_fp32 = torch.where(
+        lower_fp32 < lower,
+        torch.nextafter(lower_fp32, torch.full_like(lower_fp32, torch.inf)),
+        lower_fp32,
+    )
+    upper_fp32 = torch.where(
+        upper_fp32 > upper,
+        torch.nextafter(upper_fp32, torch.full_like(upper_fp32, -torch.inf)),
+        upper_fp32,
+    )
+    clamped = dbias.clamp(min=lower_fp32.to(dbias.dtype), max=upper_fp32.to(dbias.dtype))
+    torch.testing.assert_close(dbias, clamped, rtol=0, atol=0)
+
+
 class TestGroupedTensor:
     @staticmethod
     def setup_class(cls) -> None:
@@ -902,16 +938,9 @@ class TestGroupedTensor:
         # Each tensor occupies a contiguous chunk of a flat buffer; the kernel
         # locates each chunk via tensor_offsets, so the 2D view below only needs
         # to encode the correct total number of elements.
-        if output_dbias:
-            # Bounded multiples of 1/64 keep the FP32 bias sums exact across reduction orders.
-            input_tensors = [
-                torch.randint(-512, 513, s, device="cuda").to(torch.bfloat16) / 64
-                for s in per_tensor_shapes
-            ]
-        else:
-            input_tensors = [
-                torch.randn(s, dtype=torch.bfloat16, device="cuda") for s in per_tensor_shapes
-            ]
+        input_tensors = [
+            torch.randn(s, dtype=torch.bfloat16, device="cuda") for s in per_tensor_shapes
+        ]
         flat_buffer = torch.cat([t.reshape(-1) for t in input_tensors])
 
         first_dims_host: Optional[List[int]]
@@ -977,8 +1006,7 @@ class TestGroupedTensor:
             assert torch.equal(grouped_output.columnwise_scale_inv, expected_scales)
 
         if output_dbias:
-            expected_dbias = torch.stack([t.sum(dim=0) for t in input_tensors])
-            torch.testing.assert_close(dbias, expected_dbias, rtol=1e-5, atol=4e-3)
+            _assert_grouped_dbias_close(dbias, input_tensors)
 
     @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
     @pytest.mark.parametrize("capture", [False, True])
@@ -1973,8 +2001,7 @@ class TestGroupedTensor:
             data_off += numel
 
         if output_dbias:
-            expected_dbias = torch.stack([t.sum(dim=0) for t in input_tensors])
-            torch.testing.assert_close(dbias, expected_dbias, rtol=1e-5, atol=4e-3)
+            _assert_grouped_dbias_close(dbias, input_tensors)
 
     @pytest.mark.parametrize(
         "shape",
