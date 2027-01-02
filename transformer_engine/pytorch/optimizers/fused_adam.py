@@ -297,7 +297,9 @@ class FusedAdam(torch.optim.Optimizer):
         absmax = absmax.to(dtype=torch.float32, device=unscaled_state.device)
         torch.div(absmax, max_range, out=scale)
         if isinstance(scaled_state, Float8Tensor):
-            scaled_state._quantizer.scale.copy_(1 / scale)
+            # Keep the quantizer scale finite if the state is all zero or subnormal
+            rscale = scale.reciprocal().clamp_(max=torch.finfo(torch.float32).max)
+            scaled_state._quantizer.scale.copy_(rscale)
             scaled_state.copy_(unscaled_state)
         else:
             rscale = torch.where(scale > 0, scale.reciprocal(), 0.0)
