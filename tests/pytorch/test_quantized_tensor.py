@@ -701,6 +701,24 @@ class TestQuantizedTensor:
         assert type(tensor) is derived_type
         torch.testing.assert_close(tensor.dequantize(), torch.zeros_like(source))
 
+    @pytest.mark.parametrize("quantization", _quantization_list)
+    def test_record_stream_tracks_buffers(self, quantization: str, monkeypatch) -> None:
+        """record_stream should reach every buffer owned by the quantized tensor."""
+        tensor = make_quantizer(quantization)(torch.randn(128, 128, device="cuda"))
+        recorded = []
+        original_record_stream = torch.Tensor.record_stream
+
+        def record_stream(tensor, stream):
+            recorded.append(tensor)
+            return original_record_stream(tensor, stream)
+
+        monkeypatch.setattr(torch.Tensor, "record_stream", record_stream)
+        tensor.record_stream(torch.cuda.Stream())
+
+        buffers = [t for t in tensor.get_metadata().values() if isinstance(t, torch.Tensor)]
+        assert buffers
+        assert all(any(record is buffer for record in recorded) for buffer in buffers)
+
     @pytest.mark.parametrize("op", ("clone", "view", "reshape", "contiguous"))
     @pytest.mark.parametrize("quantization", _quantization_list)
     def test_identity_op(
