@@ -3,7 +3,8 @@
 # See LICENSE for license information.
 
 import torch
-from transformer_engine.pytorch import LayerNormMLP
+from transformer_engine.common.recipe import DelayedScaling, Float8CurrentScaling
+from transformer_engine.pytorch import LayerNormMLP, autocast, is_fp8_available
 import pytest
 
 torch.manual_seed(1234)
@@ -206,3 +207,21 @@ def test_selective_activation_checkpoint(size, seq_size):
         f" {saving} B, expected at least {0.95 * expected_saving} B (ln_fwd_mem={ln_fwd_mem},"
         f" sln_fwd_mem={sln_fwd_mem})"
     )
+
+
+@pytest.mark.skipif(not is_fp8_available(), reason="FP8 is not available")
+def test_selective_activation_checkpoint_delayed_scaling():
+    """Recomputation keeps the DelayedScaling state if backward sees another recipe."""
+    data = torch.randn((3, 64, 128), device=device)
+    outs, grads = [], []
+    for model in ModelConfig(128, 512, 1).build():
+        for x in data:
+            model.zero_grad()
+            with autocast(enabled=True, recipe=DelayedScaling()):
+                out = model(x)
+            with autocast(enabled=False, recipe=Float8CurrentScaling()):
+                out.square().mean().backward()
+        outs.append(out)
+        grads.append(_collect_param_grads(model))
+    torch.testing.assert_close(outs[1], outs[0], rtol=0, atol=0)
+    torch.testing.assert_close(grads[1], grads[0], rtol=0, atol=0)
