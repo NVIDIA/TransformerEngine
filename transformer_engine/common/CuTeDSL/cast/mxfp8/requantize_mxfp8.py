@@ -1248,7 +1248,7 @@ def _compile_warp_tile_requantization(input_dtype, hidden, swizzled, rowwise_out
             element_type,
             shape,
             stride_order=tuple(reversed(range(len(shape)))),
-            memspace=cute.AddressSpace.gmem,
+            memspace=cutlass.AddressSpace.gmem,
             assumed_align=16,
         )
 
@@ -1313,7 +1313,7 @@ def get_mxfp8_requantization_function(
                 element_type,
                 shape,
                 stride_order=tuple(reversed(range(len(shape)))),
-                memspace=cute.AddressSpace.gmem,
+                memspace=cutlass.AddressSpace.gmem,
                 assumed_align=16,
             )
 

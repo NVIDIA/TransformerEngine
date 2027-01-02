@@ -58,7 +58,7 @@ from ..tensor.nvfp4_tensor import NVFP4Quantizer
 from ..tensor.float8_blockwise_tensor import Float8BlockQuantizer
 from ..tensor.hybrid_tensor import HybridQuantizer
 from ..tensor.identity_tensor import IdentityQuantizer
-from ..tensor.utils import is_custom
+from ..tensor.utils import is_custom, get_quantized_weight_workspaces
 from ..tensor.storage.float8_tensor_storage import Float8TensorStorage
 from ..tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
 from ..tensor.storage.mxfp4_tensor_storage import MXFP4TensorStorage
@@ -990,12 +990,15 @@ def quantize_weight(
     workspace_dtype: Optional[torch.dtype] = None,
     cache: bool = False,
 ) -> Tuple[QuantizedTensorStorage, Optional[QuantizedTensorStorage]]:
-    """Quantize a weight tensor, optionally reusing a cached workspace.
+    """Prepare a weight tensor for GEMM, optionally reusing a cached workspace.
+
+    Convert the weight into a GEMM-compatible representation as needed. Caching
+    allows later microbatches to reuse that representation instead of converting again.
 
     Parameters
     ----------
     tensor: torch.Tensor, optional
-        Weight tensor to quantize.
+        Weight tensor to quantize, or an already-quantized weight.
     quantizer: Quantizer, optional
         Quantizer for casting the weight.
     workspace: QuantizedTensorStorage, optional
@@ -1024,15 +1027,19 @@ def quantize_weight(
 
     # Already-quantized weight (primary FP8 parameters)
     if isinstance(tensor, QuantizedTensor):
-        update_rowwise = True if quantizer.rowwise_usage else None
-        update_columnwise = True if quantizer.columnwise_usage else None
         tensor.update_usage(
-            rowwise_usage=update_rowwise,
-            columnwise_usage=update_columnwise,
+            rowwise_usage=True if quantizer.rowwise_usage else None,
+            columnwise_usage=True if quantizer.columnwise_usage else None,
         )
         if isinstance(quantizer, DebugQuantizer):
             tensor = quantizer.wrap_quantized_tensor(tensor)
-        return tensor, None
+            return tensor, None
+        if not cache:
+            return tensor, None
+        (weightmat,), (new_workspace,) = get_quantized_weight_workspaces(
+            [tensor], [workspace], update_workspace, skip_update_flag
+        )
+        return weightmat, new_workspace
 
     # Validate workspace
     if workspace is not None and quantizer is not None:

@@ -312,7 +312,7 @@ def compile_cutedsl_function_from_cfg(cfg: MXFP8GroupQuantizeConfig):
             out_dtype,
             logical_shape,
             stride_order=(1, 0),
-            memspace=cute.AddressSpace.gmem,
+            memspace=cutlass.AddressSpace.gmem,
             assumed_align=16,
         )
         if cfg.COLWISE
@@ -324,7 +324,7 @@ def compile_cutedsl_function_from_cfg(cfg: MXFP8GroupQuantizeConfig):
             out_dtype,
             logical_shape,
             stride_order=(1, 0),
-            memspace=cute.AddressSpace.gmem,
+            memspace=cutlass.AddressSpace.gmem,
             assumed_align=16,
         )
         if cfg.ROWWISE
@@ -339,7 +339,7 @@ def compile_cutedsl_function_from_cfg(cfg: MXFP8GroupQuantizeConfig):
             cutlass.Int64,
             (cute.sym_int64(),),
             stride_order=(0,),
-            memspace=cute.AddressSpace.gmem,
+            memspace=cutlass.AddressSpace.gmem,
             assumed_align=128,
         )
         if not cfg.IS_SINGLE_TENSOR
@@ -347,13 +347,13 @@ def compile_cutedsl_function_from_cfg(cfg: MXFP8GroupQuantizeConfig):
     )
     # The cast-noop flag is an always-present f32 pointer instead of an optional tensor, so
     # that one compiled kernel serves both an absent and a present flag (noop_flag_is_set).
-    noop_fake = cute.runtime.nullptr(Float32, mem_space=cute.AddressSpace.gmem, assumed_align=4)
+    noop_fake = cute.runtime.nullptr(Float32, mem_space=cutlass.AddressSpace.gmem, assumed_align=4)
     act_input_fake = (
         cute.runtime.make_fake_compact_tensor(
             cfg.DTYPE,
             logical_shape,
             stride_order=(1, 0),
-            memspace=cute.AddressSpace.gmem,
+            memspace=cutlass.AddressSpace.gmem,
             assumed_align=16,
         )
         if cfg.WITH_DACT
@@ -364,7 +364,7 @@ def compile_cutedsl_function_from_cfg(cfg: MXFP8GroupQuantizeConfig):
             Float32,
             (cute.sym_int64(), cute.sym_int64()),
             stride_order=(1, 0),
-            memspace=cute.AddressSpace.gmem,
+            memspace=cutlass.AddressSpace.gmem,
             assumed_align=4,
         )
         if cfg.WITH_DBIAS
@@ -376,7 +376,7 @@ def compile_cutedsl_function_from_cfg(cfg: MXFP8GroupQuantizeConfig):
             cutlass.Int64,
             (cute.sym_int32(),),
             stride_order=(0,),
-            memspace=cute.AddressSpace.gmem,
+            memspace=cutlass.AddressSpace.gmem,
             assumed_align=8,
         )
         if cfg.SHAPE_REP in (VARYING_FIRST_DIM, VARYING_BOTH_DIMS)
@@ -388,7 +388,7 @@ def compile_cutedsl_function_from_cfg(cfg: MXFP8GroupQuantizeConfig):
             cutlass.Int64,
             (cute.sym_int32(),),
             stride_order=(0,),
-            memspace=cute.AddressSpace.gmem,
+            memspace=cutlass.AddressSpace.gmem,
             assumed_align=8,
         )
         if cfg.SHAPE_REP in (VARYING_LAST_DIM, VARYING_BOTH_DIMS)
@@ -400,7 +400,7 @@ def compile_cutedsl_function_from_cfg(cfg: MXFP8GroupQuantizeConfig):
             cutlass.Int64,
             (cute.sym_int32(),),
             stride_order=(0,),
-            memspace=cute.AddressSpace.gmem,
+            memspace=cutlass.AddressSpace.gmem,
             assumed_align=8,
         )
         if cfg.SHAPE_REP != SAME_BOTH_DIMS
@@ -415,7 +415,7 @@ def compile_cutedsl_function_from_cfg(cfg: MXFP8GroupQuantizeConfig):
             cfg.DTYPE,
             logical_shape,
             stride_order=(1, 0),
-            memspace=cute.AddressSpace.gmem,
+            memspace=cutlass.AddressSpace.gmem,
             assumed_align=16,
         ),
         out_row_fake,  # mO_row
@@ -424,14 +424,14 @@ def compile_cutedsl_function_from_cfg(cfg: MXFP8GroupQuantizeConfig):
             scale_dtype,
             (cute.sym_int64(),),
             stride_order=(0,),
-            memspace=cute.AddressSpace.gmem,
+            memspace=cutlass.AddressSpace.gmem,
             assumed_align=4,
         ),
         cute.runtime.make_fake_compact_tensor(  # mS_col
             scale_dtype,
             (cute.sym_int64(),),
             stride_order=(0,),
-            memspace=cute.AddressSpace.gmem,
+            memspace=cutlass.AddressSpace.gmem,
             assumed_align=4,
         ),
         offsets_fake,  # mOffsets

@@ -3722,10 +3722,7 @@ def _mxfp8_transpose_swizzle_unfused(fp8_tensors, src_format):
         t._rowwise_scale_inv = rp.view(-1, rp.shape[-1]) if rp is not None else None
         t._columnwise_scale_inv = cp.view(-1, cp.shape[-1]) if cp is not None else None
 
-    tex.multi_tensor_swizzle_scales_for_gemm_unchecked_(fp8_tensors, True, False)
-    tex.multi_tensor_swizzle_scales_for_gemm_unchecked_(fp8_tensors, False, True)
-    for t in fp8_tensors:
-        t._with_gemm_swizzled_scales = True
+    tex.multi_tensor_swizzle_scales_for_gemm_unchecked_(fp8_tensors, True, True)
 
 
 def combine_and_quantize(

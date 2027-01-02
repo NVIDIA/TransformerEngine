@@ -823,9 +823,6 @@ class MultiheadAttention(torch.nn.Module):
 
                              * during FP8 training, it allows caching of the FP8 versions of
                                the weights
-                             * it also allows skipping gradient accumulation during the
-                               first microbatch (since it is the first gradient being
-                               produced)
         checkpoint_core_attention: bool, default = False
                                   If ``True``, forward activations for core attention are recomputed
                                   during the backward pass in order to save memory that would
