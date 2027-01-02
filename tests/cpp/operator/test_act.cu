@@ -430,9 +430,11 @@ TEST(ActTest, TestDGatedUnalignedGrad) {
   using namespace test;
 
   constexpr size_t rows = 64;
-  constexpr size_t hidden = 128;
-  // Offset by 1 BF16 element so grad is contiguous (rows x hidden) but misaligned mod 32B,
-  // while input and output remain 32B-aligned.
+  // Width 112 (224B per BF16 row) stays 16B-vector-aligned while bypassing Blackwell TMA dispatch
+  // so the public API exercises DGatedActivationKernelLauncher directly on all architectures.
+  constexpr size_t hidden = 112;
+  // Offset by 1 BF16 element (2B) so grad is contiguous but misaligned mod 16B,
+  // while input and output remain 16B-aligned.
   Tensor grad_storage("grad_storage", std::vector<size_t>{rows * hidden + 16}, DType::kBFloat16);
   fillUniform(&grad_storage);
   const std::vector<size_t> grad_shape = {rows, hidden};
