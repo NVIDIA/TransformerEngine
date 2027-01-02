@@ -363,6 +363,26 @@ class TestFusedAdam(TestFusedOptimizer):
                 ref_optim.state[ref_param]["master_param"],
             )
 
+    def test_capturable_after_grad_scaler_unscale(self):
+        """Capturable Adam must not unscale gradients that GradScaler.unscale_ already unscaled."""
+        ref_param = torch.nn.Parameter(torch.randn(64, device="cuda"))
+        tst_param = torch.nn.Parameter(ref_param.detach().clone())
+        ref_optim = self.fused_optim([ref_param], capturable=False, **self.options)
+        tst_optim = self.fused_optim([tst_param], capturable=True, **self.options)
+        scaler = torch.amp.GradScaler("cuda", init_scale=16.0)
+        for _ in range(3):
+            ref_param.grad = torch.randn(64, device="cuda")
+            tst_optim.zero_grad()
+            scaler.scale((tst_param * ref_param.grad).sum()).backward()
+            scaler.unscale_(tst_optim)
+            scaler.step(tst_optim)
+            scaler.update()
+            ref_optim.step()
+        torch.testing.assert_close(tst_param, ref_param)
+        torch.testing.assert_close(
+            tst_optim.state[tst_param]["exp_avg"], ref_optim.state[ref_param]["exp_avg"]
+        )
+
     # NOTE(mkozuki): Current threshold values look too small for BFloat16.
     # TODO(mkozuki): Refactor `TestFusedOptimizer`
     def test_half(self):
