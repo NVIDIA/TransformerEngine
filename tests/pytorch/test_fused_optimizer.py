@@ -948,6 +948,27 @@ class TestFusedAdam(TestFusedOptimizer):
             skip_assert=True,
         )
 
+    @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+    @pytest.mark.parametrize(
+        "fp8_state, first_grad",
+        [("exp_avg", 0.0), ("exp_avg", 1e-37), ("exp_avg_sq", 0.0), ("exp_avg_sq", 1e-21)],
+    )
+    def test_fp8_state_vanishing_grad(self, fp8_state, first_grad):
+        """An FP8 state that is zero or subnormal does not make the parameters NaN."""
+        options = {"lr": 1e-3, "weight_decay": 0}
+        ref_param, tst_param, ref_optim, tst_optim = self.gen_param_optim(
+            [torch.rand(64, 64, device="cuda")],
+            options,
+            {**options, "master_weights": True, f"{fp8_state}_dtype": torch.uint8},
+        )
+        for step in range(3):
+            self.gen_grad(ref_param, tst_param)
+            if step == 0:
+                ref_param[0].grad.fill_(first_grad)
+            ref_optim.step()
+            tst_optim.step()
+        torch.testing.assert_close(ref_param, tst_param, rtol=0, atol=1e-2)
+
     @pytest.mark.skipif(not is_bf16_available(), reason="bf16 if not supported")
     def test_bf16_model_weight_cast(self):
         dtype = torch.bfloat16
