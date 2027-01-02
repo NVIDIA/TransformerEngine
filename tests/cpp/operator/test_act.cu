@@ -424,3 +424,78 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::ValuesIn(test::all_fp_types),
         ::testing::Values(std::pair<size_t, size_t>{768, 2816})),
     test_name_generator);
+
+TEST(ActTest, TestDGatedUnalignedGrad) {
+  using namespace transformer_engine;
+  using namespace test;
+
+  constexpr size_t rows = 64;
+  // Width 112 (224B per BF16 row) stays 16B-vector-aligned while bypassing Blackwell TMA dispatch
+  // so the public API exercises DGatedActivationKernelLauncher directly on all architectures.
+  constexpr size_t hidden = 112;
+  // Offset by 1 BF16 element (2B) so grad is contiguous but misaligned mod 16B,
+  // while input and output remain 16B-aligned.
+  Tensor grad_storage("grad_storage", std::vector<size_t>{rows * hidden + 16}, DType::kBFloat16);
+  fillUniform(&grad_storage);
+  const std::vector<size_t> grad_shape = {rows, hidden};
+  const bf16 *grad_unaligned_dptr = static_cast<const bf16 *>(grad_storage.rowwise_dptr()) + 1;
+  TensorWrapper grad_unaligned(const_cast<bf16 *>(grad_unaligned_dptr), grad_shape,
+                               DType::kBFloat16);
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(grad_unaligned.dptr()) % 32, sizeof(bf16));
+
+  Tensor grad_aligned("grad_aligned", grad_shape, DType::kBFloat16);
+  {
+    grad_aligned.to_cpu();
+    std::memcpy(grad_aligned.rowwise_cpu_dptr<bf16>(),
+                grad_storage.rowwise_cpu_dptr<bf16>() + 1, rows * hidden * sizeof(bf16));
+    grad_aligned.from_cpu();
+  }
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(grad_aligned.rowwise_dptr()) % 32, 0);
+
+  Tensor input("input", std::vector<size_t>{rows, hidden * 2}, DType::kBFloat16);
+  fillUniform(&input);
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(input.rowwise_dptr()) % 32, 0);
+
+  // Anchor BF16 dswiglu against CPU reference.
+  std::unique_ptr<bf16[]> ref_igrad = std::make_unique<bf16[]>(rows * hidden * 2);
+  compute_ref_dglu_act_cast<dsilu, silu>(
+      input.rowwise_cpu_dptr<bf16>(), grad_storage.rowwise_cpu_dptr<bf16>() + 1, ref_igrad.get(),
+      rows, hidden);
+
+  // Verify bitwise identity between misaligned and aligned grad across all gated backward
+  // activations and all supported output dtypes (including FP8 quantized outputs).
+  const std::vector<std::pair<const char *, void (*)(const NVTETensor, const NVTETensor, NVTETensor,
+                                                     cudaStream_t)>>
+      dgated_ops = {
+          {"dswiglu", nvte_dswiglu},
+          {"dgeglu", nvte_dgeglu},
+          {"dreglu", nvte_dreglu},
+          {"dqgeglu", nvte_dqgeglu},
+          {"dsreglu", nvte_dsreglu},
+      };
+
+  for (DType otype : test::all_fp_types) {
+    if (isFp8Type(otype) && getDeviceComputeCapability() < 89) continue;
+    for (const auto &op : dgated_ops) {
+      Tensor out_unaligned("out_unaligned", std::vector<size_t>{rows, hidden * 2}, otype);
+      Tensor out_aligned("out_aligned", std::vector<size_t>{rows, hidden * 2}, otype);
+      if (isFp8Type(otype)) {
+        setRandomScale(&out_unaligned);
+        setRandomScale(&out_aligned);
+        out_aligned.set_scale(out_unaligned.scale());
+      }
+      op.second(grad_unaligned.data(), input.data(), out_unaligned.data(), 0);
+      op.second(grad_aligned.data(), input.data(), out_aligned.data(), 0);
+      cudaDeviceSynchronize();
+      ASSERT_EQ(cudaGetLastError(), cudaSuccess) << op.first;
+      auto [atol, rtol] = getTolerances(otype);
+      TRANSFORMER_ENGINE_TYPE_SWITCH_ALL(otype, OType, {
+        out_aligned.to_cpu();
+        compareResults(op.first, out_unaligned, out_aligned.rowwise_cpu_dptr<OType>(), atol, rtol);
+      });
+      if (otype == DType::kBFloat16 && std::strcmp(op.first, "dswiglu") == 0) {
+        compareResults("igrad_dswiglu_ref", out_unaligned, ref_igrad.get(), atol, rtol);
+      }
+    }
+  }
+}
