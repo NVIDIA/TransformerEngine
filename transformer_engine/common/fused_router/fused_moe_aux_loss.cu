@@ -58,8 +58,8 @@ inline int select_aux_loss_fwd_grid_size(int num_rows, int num_cols, int kVec) {
   const int vecs_per_row = std::max(1, num_cols / kVec);
   const int col_threads = select_aux_loss_col_threads(vecs_per_row);
   const int row_threads = std::max(1, kAuxLossFwdThreads / col_threads);
-  const int64_t row_blocks =
-      std::max<int64_t>(1, DIVUP(static_cast<int64_t>(num_rows), static_cast<int64_t>(row_threads)));
+  const int64_t row_blocks = std::max<int64_t>(
+      1, DIVUP(static_cast<int64_t>(num_rows), static_cast<int64_t>(row_threads)));
   return std::min(aux_loss_reduction_blocks(num_rows), static_cast<int>(row_blocks));
 }
 
@@ -110,7 +110,8 @@ __global__ void __launch_bounds__(kAuxLossFwdThreads)
       }
 
       int64_t row = row_start;
-      const DataType* row_ptr = probs + static_cast<size_t>(row) * col_stride + static_cast<size_t>(col);
+      const DataType* row_ptr =
+          probs + static_cast<size_t>(row) * col_stride + static_cast<size_t>(col);
       for (; row + row_step * 3 < total_rows; row += row_step * 4, row_ptr += ptr_step * 4) {
         VecT v0, v1, v2, v3;
         v0.load_from(row_ptr);
