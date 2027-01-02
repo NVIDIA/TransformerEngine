@@ -114,8 +114,8 @@ __global__ void __launch_bounds__(kPaddingThreadsPerBlock)
 }
 
 __device__ __forceinline__ void copy_bytes_warp(unsigned char* __restrict__ dst,
-                                                const unsigned char* __restrict__ src, size_t nbytes,
-                                                int lane_id) {
+                                                const unsigned char* __restrict__ src,
+                                                size_t nbytes, int lane_id) {
   const uintptr_t dst_addr = reinterpret_cast<uintptr_t>(dst);
   const uintptr_t src_addr = reinterpret_cast<uintptr_t>(src);
   const uintptr_t common = dst_addr | src_addr;
@@ -214,8 +214,8 @@ __global__ void __launch_bounds__(kPaddingThreadsPerBlock)
   const int copy_rows = kUnpad ? target_rows : ((num_rows < target_rows) ? num_rows : target_rows);
 
   const int global_warp = local_bid * kPaddingWarpsPerBlock + warp_id;
-  const int total_warps = (args.block_range[tensor_id + 1] - args.block_range[tensor_id]) *
-                          kPaddingWarpsPerBlock;
+  const int total_warps =
+      (args.block_range[tensor_id + 1] - args.block_range[tensor_id]) * kPaddingWarpsPerBlock;
 
   const unsigned char* in_base = reinterpret_cast<const unsigned char*>(args.input_list[tensor_id]);
   unsigned char* out_base = reinterpret_cast<unsigned char*>(args.output_list[tensor_id]);
@@ -231,8 +231,7 @@ __global__ void __launch_bounds__(kPaddingThreadsPerBlock)
 }
 
 template <bool kUnpad>
-void flush_padding_batch(MultiPaddingArgs& args, bool is_vec16, DType type,
-                         cudaStream_t stream) {
+void flush_padding_batch(MultiPaddingArgs& args, bool is_vec16, DType type, cudaStream_t stream) {
   if (args.num_tensors == 0) return;
   const int n_blocks = args.block_range[args.num_tensors];
   if (n_blocks > 0) {
