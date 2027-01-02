@@ -132,7 +132,7 @@ def fused_transpose_swizzle(fp8_tensors: List, src_format: str) -> None:
     # compiled Triton specialization.
     rows.sort(key=lambda item: (item[10], item[11], item[5]))
     for idx, item in enumerate(rows):
-        B, S, KP = item[2], item[3], item[6]
+        B, S, H, KP = item[2], item[3], item[4], item[6]
         rows[idx] = (item[0], item[1], total, *item[2:])
         total += B * H * S * KP
     for idx, item in enumerate(cols):
@@ -175,9 +175,11 @@ def fused_transpose_swizzle(fp8_tensors: List, src_format: str) -> None:
 
         mode_k_set = set(row_modes)
         block_kt = triton.next_power_of_2(max_kp // 4)
+        dummy_src = buf[:4].view(row_args[0][0].dtype)
+        dummy_row = (dummy_src, buf_i32, 1, 128, 0, 4, 0, 0, 0, 0)
         if len(mode_k_set) == 1 and row_modes[0][0] != _MODE_U8:
             only_mode = row_modes[0][0]
-            row_args += [(buf, buf_i32, 1, 128, 0, 4, 0, 0, 0, 0)] * (MAX_TENSORS - len(row_args))
+            row_args += [dummy_row] * (MAX_TENSORS - len(row_args))
             flat = []
             for src_v, dst_v, H, S, _DR, _KP, ss_v, sb_v, sh_v, progs in row_args:
                 flat.extend((src_v, dst_v, H, S, ss_v, sb_v, sh_v, progs))
@@ -188,14 +190,15 @@ def fused_transpose_swizzle(fp8_tensors: List, src_format: str) -> None:
                 K=row_modes[0][1],
             )
         elif mode_k_set == {(_MODE_U8, 1)}:
-            row_args += [(buf, buf_i32, 1, 128, 0, 4, 0, 0, 0, 0)] * (MAX_TENSORS - len(row_args))
+            row_args += [dummy_row] * (MAX_TENSORS - len(row_args))
             rowwise_bhsd_swizzle_u8_kernel[(total_row_programs,)](
                 *[a for args in row_args for a in args],
                 HB=_ROWWISE_HEADS,
                 BLOCK_KT=block_kt,
             )
         else:
-            row_args += [(buf, buf_i32, 1, 128, 0, 4, 0, 0, 0, 0)] * (MAX_TENSORS - len(row_args))
+            u8_dummy = (buf, buf_i32, 1, 128, 0, 4, 0, 0, 0, 0)
+            row_args += [u8_dummy] * (MAX_TENSORS - len(row_args))
             row_modes += [(_MODE_U8, 1)] * (MAX_TENSORS - len(row_modes))
             rowwise_bhsd_swizzle_mixed_kernel[(total_row_programs,)](
                 *[a for args in row_args for a in args],

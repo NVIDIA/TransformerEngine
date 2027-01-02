@@ -49,7 +49,7 @@ def _rowwise_tile_u8(
     wt = tl.trans(word)
     tile = (b * H + h) * n_st + st
     off = (tile * (KP // 4) + kt)[:, None] * 128 + w[None, :]
-    tl.store(dst_w + off, wt, mask=(h < H)[:, None])
+    tl.store(dst_w + off, wt, mask=((h < H) & (kt < KP // 4))[:, None])
 
 
 @triton.jit
