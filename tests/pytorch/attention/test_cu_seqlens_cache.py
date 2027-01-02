@@ -92,3 +92,12 @@ def test_cu_seqlens_cache_isolated_between_inference_and_train_forward():
     assert out_inf.device == dev
     assert out_tr.device == dev
     assert dpa_utils._cu_seqlens_cache[inf_key] is not dpa_utils._cu_seqlens_cache[train_key]
+
+
+def test_cu_seqlens_cache_skips_cuda_graph_capture():
+    """Offsets created during graph capture have no data yet, so they must not be cached."""
+    dev = torch.device("cuda", torch.cuda.current_device())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        dpa_utils.get_full_cu_seqlens(2, 8, dev)
+    assert dpa_utils.get_full_cu_seqlens(2, 8, dev).tolist() == [0, 8, 16]

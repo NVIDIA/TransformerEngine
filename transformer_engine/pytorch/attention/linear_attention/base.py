@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, Generator, Optional, Tuple, Union
 
 import torch
 
+from transformer_engine.pytorch.attention.dot_product_attention.utils import get_full_cu_seqlens
 from transformer_engine.pytorch.constants import dist_group_type
 from transformer_engine.pytorch.distributed import get_distributed_world_size, checkpoint
 from transformer_engine.pytorch.utils import nvtx_range_pop, nvtx_range_push
@@ -104,8 +105,6 @@ class LinearAttentionKernelAdapter(torch.nn.Module):
         self.num_q_heads = num_q_heads
         self.qk_head_dim = qk_head_dim
         self.v_head_dim = v_head_dim
-        self._dense_cu_seqlens_key: Optional[Tuple[torch.device, int, int]] = None
-        self._dense_cu_seqlens: Optional[torch.Tensor] = None
         # Resolved here when the cuDNN frontend is available so that the op is a plain
         # attribute during `torch.compile` tracing. A missing runtime is only reported
         # when the module is first run, so constructing it does not require cuDNN
@@ -232,13 +231,7 @@ class LinearAttentionKernelAdapter(torch.nn.Module):
             batch_size, sequence_length = query_layer.shape[:2]
         else:
             sequence_length, batch_size = query_layer.shape[:2]
-        cache_key = (device, batch_size, sequence_length)
-        if self._dense_cu_seqlens_key != cache_key:
-            self._dense_cu_seqlens = (
-                torch.arange(batch_size + 1, dtype=torch.int32, device=device) * sequence_length
-            )
-            self._dense_cu_seqlens_key = cache_key
-        return self._dense_cu_seqlens, sequence_length
+        return get_full_cu_seqlens(batch_size, sequence_length, device), sequence_length
 
     def _validate_initial_state(
         self,

@@ -336,6 +336,30 @@ def test_gdn_dense_layout(qkv_format, dtype, compile_model):
     _assert_rms_close(output, expected, _FWD_TOL[dtype], "output")
 
 
+@requires_gdn
+def test_gdn_dense_cuda_graph_after_other_shape():
+    """A dense CUDA graph stays valid after the module runs with another sequence length."""
+    batch, sequence, heads, dim = 2, 128, 2, 64
+    attention = GatedDeltaNetAttention(
+        num_attention_heads=heads, kv_channels=dim, qkv_format="bshd"
+    )
+    inputs = _inputs(batch, sequence, heads, heads, dim, dim)
+    with torch.no_grad():
+        expected = attention(*inputs).clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = attention(*inputs)
+
+        attention(*_inputs(batch, sequence // 2, heads, heads, dim, dim))
+        # Reuse any memory that the call above released, with valid offsets of other sequences
+        offsets = torch.tensor([0, sequence // 2, batch * sequence], dtype=torch.int32).cuda()
+        other = [offsets.clone() for _ in range(4096)]
+        graph.replay()
+
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    del other
+
+
 def test_gdn_rejects_value_head_count_that_changes_output_width():
     """GatedDeltaNetAttention's output width cannot be changed by the runtime V tensor."""
     q, k, v, g, beta = _inputs(1, 128, 1, 2)
