@@ -11,6 +11,7 @@ from typing import Optional
 import warnings
 
 import torch
+from torch.amp.grad_scaler import OptState
 from torch.distributed._tensor import DTensor
 import transformer_engine_torch as tex
 from transformer_engine.pytorch.tensor.float8_tensor import Float8Tensor, Float8Quantizer
@@ -879,7 +880,11 @@ class FusedAdam(torch.optim.Optimizer):
 
                 # get unscale scale factor
                 scale, inv_scale = None, None
-                if grad_scaler:
+                # After GradScaler.unscale_() the gradients are already unscaled
+                if (
+                    grad_scaler
+                    and grad_scaler._per_optimizer_states[id(self)]["stage"] is OptState.READY
+                ):
                     scale = grad_scaler._get_scale_async()
                     inv_scale = scale.double().reciprocal().float()
                 else:
