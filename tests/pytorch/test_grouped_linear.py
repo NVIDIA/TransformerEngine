@@ -1046,9 +1046,12 @@ def _apply_grouped_bias_ref(
 @pytest.mark.parametrize("accumulate", [False, True])
 @pytest.mark.parametrize("use_bias_scale", [False, True])
 def test_grouped_gemm_grouped_tensor(z, m, n, k, case, layout, accumulate, use_bias_scale) -> None:
-    if torch.cuda.get_device_capability() < (9, 0):
-        pytest.skip("Grouped GEMM requires Hopper (SM90) or newer.")
-    if torch.cuda.get_device_capability() < (10, 0):
+    # TODO(KshitijLakhani): Enable the SM12x BF16 and MXFP8 cases as the CUTLASS
+    # packed grouped GEMM backend adds support for their layouts.
+    device_capability = torch.cuda.get_device_capability()
+    if not (9, 0) <= device_capability <= (11, 0):
+        pytest.skip("Packed BF16 grouped GEMM requires SM90 through SM110.")
+    if device_capability < (10, 0):
         if tex.get_cublasLt_version() < 130400:
             pytest.skip("Grouped GEMM on Hopper requires cuBLAS 13.4+.")
     if tex.get_cublasLt_version() < 130300:
@@ -1537,8 +1540,8 @@ def test_grouped_gemm_grouped_tensor_mxfp8(
 ) -> None:
     if tex.get_cublasLt_version() < 130300:
         pytest.skip("Grouped GEMM requires cuBLAS 13.3+.")
-    if torch.cuda.get_device_capability() < (10, 0):
-        pytest.skip("Grouped GEMM requires Blackwell (SM100) or newer.")
+    if not (10, 0) <= torch.cuda.get_device_capability() <= (11, 0):
+        pytest.skip("Packed MXFP8 grouped GEMM requires SM100 through SM110.")
     if dtype == torch.bfloat16 and not is_bf16_available():
         pytest.skip("bfloat16 is required for grouped GEMM test.")
 

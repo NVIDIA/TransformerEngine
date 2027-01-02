@@ -14,11 +14,13 @@
 #include <transformer_engine/gemm.h>
 #include <transformer_engine/transformer_engine.h>
 
+#include <cmath>
 #include <iostream>
 #include <limits>
 #include <random>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "../cpp/test_common.h"
@@ -48,6 +50,25 @@ void ReferenceGemm(NVTETensor a, NVTETensor b, NVTETensor d, NVTETensor bias,
   const float beta = accumulate ? 1.0f : 0.0f;
   nvte_cublas_gemm(transa, transb, &alpha, a, b, &beta, accumulate ? d : nullptr, d, workspace,
                    config, stream);
+}
+
+template <typename T>
+int OrderedHalfBits(T value) {
+  unsigned short bits;
+  if constexpr (std::is_same_v<T, test::fp16>) {
+    bits = __half_as_ushort(value);
+  } else {
+    static_assert(std::is_same_v<T, test::bf16>);
+    bits = __bfloat16_as_ushort(value);
+  }
+  const int magnitude = bits & 0x7fff;
+  return bits & 0x8000 ? -magnitude : magnitude;
+}
+
+template <typename T>
+bool WithinOneOutputUlp(T actual, float expected) {
+  return std::isfinite(static_cast<float>(actual)) && std::isfinite(expected) &&
+         std::abs(OrderedHalfBits(actual) - OrderedHalfBits(static_cast<T>(expected))) <= 1;
 }
 
 }  // namespace
@@ -370,7 +391,8 @@ class CommGemmFixure : public ::testing::TestWithParam<Params> {
     auto workspace = Make<uint8_t>(1, 32 << 20, 1.0);
 
     std::vector<float> out_golden{};
-    if (overlap_type() == OverlapType::kAllGather) {
+    const bool all_gather = overlap_type() == OverlapType::kAllGather;
+    if (all_gather) {
       // Build AG reference input by explicitly all-gathering the sharded input operand.
       std::vector<BType> b_global_data{};
       if (transb) {
@@ -446,7 +468,17 @@ class CommGemmFixure : public ::testing::TestWithParam<Params> {
     NVTE_CHECK_CUDA(
         cudaMemcpy(out.data(), d.rowwise_dptr(), out.size() * sizeof out[0], cudaMemcpyDefault));
     NVTE_CHECK(out.size() == out_golden.size());
+    constexpr bool is_fp16_or_bf16_gemm =
+        std::is_same_v<AType, DType> && std::is_same_v<BType, DType> &&
+        (std::is_same_v<DType, test::fp16> || std::is_same_v<DType, test::bf16>);
+    // On SM120, cuBLASMp can store split-K partials in FP16/BF16. This can
+    // shift outputs by one ULP relative to the cuBLASLt reference's FP32 partials.
+    const bool allow_one_output_ulp =
+        is_fp16_or_bf16_gemm && all_gather && GetDeviceComputeCapability(rank_) == 120;
     for (size_t i = 0; i < out.size(); ++i) {
+      if constexpr (is_fp16_or_bf16_gemm) {
+        if (allow_one_output_ulp && WithinOneOutputUlp(out[i], out_golden[i])) continue;
+      }
       EXPECT_NEAR(static_cast<float>(out[i]), out_golden[i], tol);
     }
   }
