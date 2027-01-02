@@ -831,3 +831,36 @@ def test_kv_cache(dtype, model, qkv_format, is_paged, backend, module, is_cuda_g
     if backend == "FlashAttention" and not fa_utils.v3_is_installed:
         config.max_seqlen_q = config_max_seqlen_q
         config.max_seqlen_kv = config_max_seqlen_kv
+
+
+@torch.no_grad()
+def test_kv_cache_does_not_change_later_calls(monkeypatch):
+    """A call with a KV cache must not change how later calls use the padding mask."""
+    for name in ("NVTE_FLASH_ATTN", "NVTE_FUSED_ATTN", "NVTE_UNFUSED_ATTN"):
+        monkeypatch.setenv(name, "1")
+    reset_rng_states()
+    config = ModelConfig(3, 16, 8, 32)
+    layer = TransformerLayer(
+        config.hidden_size,
+        4 * config.hidden_size,
+        config.num_heads,
+        layer_number=1,
+        hidden_dropout=0.0,
+        attention_dropout=0.0,
+        params_dtype=torch.float16,
+        self_attn_mask_type="padding_causal",
+        attn_input_format="bshd",
+    )
+    x = torch.randn(3, 16, config.hidden_size, dtype=torch.float16, device="cuda")
+    valid = torch.arange(16, device="cuda") < torch.tensor([[16], [9], [5]], device="cuda")
+    attention_mask = ~valid[:, None, None, :]
+    expected = layer(x, attention_mask=attention_mask)[valid]
+
+    inference_params = InferenceParams(
+        1, 64, num_heads_kv=config.num_heads, head_dim_k=config.head_dim_qk, dtype=torch.float16
+    )
+    inference_params.pre_step(OrderedDict({0: 4}))
+    layer(x[:1, :4], inference_params=inference_params)
+
+    actual = layer(x, attention_mask=attention_mask)[valid]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
