@@ -230,9 +230,10 @@ __global__ void __launch_bounds__(kPaddingThreadsPerBlock)
        idx += static_cast<size_t>(total_warps)) {
     const size_t row = (chunks_per_row == 1) ? idx : (idx / chunks_per_row);
     const size_t byte_off = (chunks_per_row == 1) ? 0 : ((idx % chunks_per_row) * chunk_sz);
-    const size_t len = (chunks_per_row == 1)
-                           ? row_bytes
-                           : ((byte_off + chunk_sz < row_bytes) ? chunk_sz : (row_bytes - byte_off));
+    const size_t len =
+        (chunks_per_row == 1)
+            ? row_bytes
+            : ((byte_off + chunk_sz < row_bytes) ? chunk_sz : (row_bytes - byte_off));
     const size_t row_offset = row * row_bytes + byte_off;
     if (static_cast<int>(row) < copy_rows) {
       copy_bytes_warp(out_base + row_offset, in_base + row_offset, len, lane_id);
@@ -317,8 +318,8 @@ void launch_multi_padding(const std::vector<Tensor*>& input_list,
           static_cast<size_t>(kPaddingWarpsPerBlock) * 64;  // 512 warps
       size_t chunk_bytes = row_bytes;
       if (target_rows < static_cast<int>(kTargetWideRowWarps) && row_bytes > kMinRowChunkBytes) {
-        chunk_bytes = std::max(kMinRowChunkBytes, (row_bytes + kTargetWideRowWarps - 1) /
-                                                      kTargetWideRowWarps);
+        chunk_bytes = std::max(kMinRowChunkBytes,
+                               (row_bytes + kTargetWideRowWarps - 1) / kTargetWideRowWarps);
         chunk_bytes = (chunk_bytes + 15) & ~size_t{15};
         dst_args.chunk_bytes_list[pos] = static_cast<int>(chunk_bytes);
       }
