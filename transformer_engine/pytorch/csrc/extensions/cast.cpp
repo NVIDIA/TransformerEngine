@@ -505,8 +505,12 @@ py::object group_quantize(const at::Tensor &input, py::handle quantizer, const s
 
   if (empty_input_buffer) {
     // early return for empty input buffer
-    // just return the output tensor as is
-    // no need to quantize
+    // no need to quantize, but the per-tensor scales and amaxes are not empty and GEMM
+    // kernels still read them
+    for (const char *name : {"scale_inv", "columnwise_scale_inv", "amax", "columnwise_amax"}) {
+      py::object buffer = grouped_output_py.attr(name);
+      if (!buffer.is_none()) buffer.cast<at::Tensor>().zero_();
+    }
     return py::reinterpret_borrow<py::object>(grouped_output_py);
   }
 

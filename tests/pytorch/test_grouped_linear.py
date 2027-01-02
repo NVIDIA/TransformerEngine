@@ -1384,6 +1384,9 @@ def test_grouped_gemm_grouped_tensor_zero_work(layout, accumulate, quant_type) -
 
     def _make_zero_tokens_grouped_tensor(logical_last_dim, is_a):
         """Create a GroupedTensor with non-zero logical_shape but zero first_dims."""
+        # Uninitialized scales must not reach the GEMM, so leave NaNs in the allocator cache
+        freed = [torch.full((z,), float("nan"), device=device) for _ in range(64)]
+        del freed
         buf = torch.randn(0, logical_last_dim, dtype=dtype, device=device)
         if test_recipe is not None:
             if is_a:
