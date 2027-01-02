@@ -9,8 +9,10 @@
 #include <transformer_engine/fused_router.h>
 
 #include <algorithm>
+#include <cstdint>
 
 #include "../common.h"
+#include "../util/cuda_runtime.h"
 #include "../util/logging.h"
 #include "../utils.cuh"
 #include "utils.h"
@@ -21,11 +23,164 @@ namespace fused_router {
 // Fixed launch geometry for each input shape bounds scratch to at most 1 KiB.
 // Each CTA contributes one FP32 partial sum.
 constexpr int kAuxLossMaxReductionBlocks = 256;
+constexpr int kAuxLossFwdThreads = 512;
+constexpr int kAuxLossFwdWarps = kAuxLossFwdThreads / kThreadsPerWarp;
+constexpr int kAuxLossBwdThreads = 256;
+constexpr int kAuxLossBwdWarps = kAuxLossBwdThreads / kThreadsPerWarp;
 
 int aux_loss_reduction_blocks(int num_rows) {
   NVTE_CHECK(num_rows >= 0, "num_rows must be nonnegative, got ", num_rows);
   return std::max(1, std::min(num_rows, kAuxLossMaxReductionBlocks));
 }
+
+namespace {
+
+// Pick the widest vector byte width in {16, 8, 4, 2, 1} that divides both the
+// row byte length and base pointer alignment, returning elements per load/store.
+template <typename DataType>
+inline int select_aux_loss_vec_elts(const DataType* ptr, int num_cols) {
+  const size_t row_bytes = static_cast<size_t>(num_cols) * sizeof(DataType);
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+  for (size_t vec_bytes : {size_t{16}, size_t{8}, size_t{4}, size_t{2}, size_t{1}}) {
+    if (vec_bytes > 16 || vec_bytes % sizeof(DataType) != 0) continue;
+    if ((row_bytes % vec_bytes) == 0 && (addr % vec_bytes) == 0) {
+      return static_cast<int>(vec_bytes / sizeof(DataType));
+    }
+  }
+  return 1;
+}
+
+inline int select_aux_loss_col_threads(int vecs_per_row) {
+  return std::max(1, std::min(vecs_per_row, kAuxLossFwdThreads));
+}
+
+inline int select_aux_loss_fwd_grid_size(int num_rows, int num_cols, int kVec) {
+  const int vecs_per_row = std::max(1, num_cols / kVec);
+  const int col_threads = select_aux_loss_col_threads(vecs_per_row);
+  const int row_threads = std::max(1, kAuxLossFwdThreads / col_threads);
+  const int64_t row_blocks = std::max<int64_t>(
+      1, DIVUP(static_cast<int64_t>(num_rows), static_cast<int64_t>(row_threads)));
+  return std::min(aux_loss_reduction_blocks(num_rows), static_cast<int>(row_blocks));
+}
+
+// Shared vectorized forward reduction body for host-scalar and graph-safe paths.
+// Uses 2D thread tiling (col_threads x row_threads) inside a fixed-size CTA so
+// small and non-power-of-2 expert counts keep full warp occupancy while wide
+// expert counts stream 128-bit coalesced loads over strided CTA row partitions.
+template <bool kGraphSafe, typename DataType, typename IndexType, int kVec>
+__global__ void __launch_bounds__(kAuxLossFwdThreads)
+    fused_moe_aux_loss_forward_vec_kernel(const DataType* __restrict__ probs,
+                                          const IndexType* __restrict__ tokens_per_expert,
+                                          int total_num_tokens,
+                                          const int64_t* __restrict__ total_num_tokens_ptr,
+                                          int num_experts, int num_rows, int num_cols, int topk,
+                                          float coeff, float* __restrict__ Coeff_buf,
+                                          float* __restrict__ partial_sums, int col_threads) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int row_threads = kAuxLossFwdThreads / col_threads;
+  const int active_threads = row_threads * col_threads;
+  const bool is_active = tid < active_threads;
+  const int ty = is_active ? (tid / col_threads) : 0;
+  const int tx = is_active ? (tid - ty * col_threads) : 0;
+
+  const int64_t vecs_per_row = static_cast<int64_t>(num_cols) / kVec;
+  const int64_t row_step = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(row_threads);
+  const int64_t row_start =
+      static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(row_threads) + ty;
+  const int64_t total_rows = static_cast<int64_t>(num_rows);
+  const size_t col_stride = static_cast<size_t>(num_cols);
+  const size_t ptr_step = static_cast<size_t>(row_step) * col_stride;
+
+  using VecT = Vec<DataType, kVec>;
+  CompType thread_sum = CompType(0);
+
+  if (is_active) {
+    for (int64_t v = tx; v < vecs_per_row; v += col_threads) {
+      const int64_t col = v * kVec;
+      CompType tpe[kVec];
+#pragma unroll
+      for (int e = 0; e < kVec; ++e) {
+        tpe[e] = static_cast<CompType>(tokens_per_expert[col + e]);
+      }
+
+      CompType acc[kVec];
+#pragma unroll
+      for (int e = 0; e < kVec; ++e) {
+        acc[e] = CompType(0);
+      }
+
+      int64_t row = row_start;
+      const DataType* row_ptr =
+          probs + static_cast<size_t>(row) * col_stride + static_cast<size_t>(col);
+      for (; row + row_step * 3 < total_rows; row += row_step * 4, row_ptr += ptr_step * 4) {
+        VecT v0, v1, v2, v3;
+        v0.load_from(row_ptr);
+        v1.load_from(row_ptr + ptr_step);
+        v2.load_from(row_ptr + ptr_step * 2);
+        v3.load_from(row_ptr + ptr_step * 3);
+#pragma unroll
+        for (int e = 0; e < kVec; ++e) {
+          acc[e] += static_cast<CompType>(v0.data.elt[e]);
+          acc[e] += static_cast<CompType>(v1.data.elt[e]);
+          acc[e] += static_cast<CompType>(v2.data.elt[e]);
+          acc[e] += static_cast<CompType>(v3.data.elt[e]);
+        }
+      }
+      for (; row < total_rows; row += row_step, row_ptr += ptr_step) {
+        VecT v0;
+        v0.load_from(row_ptr);
+#pragma unroll
+        for (int e = 0; e < kVec; ++e) {
+          acc[e] += static_cast<CompType>(v0.data.elt[e]);
+        }
+      }
+
+#pragma unroll
+      for (int e = 0; e < kVec; ++e) {
+        thread_sum += acc[e] * tpe[e];
+      }
+    }
+  }
+
+  __shared__ CompType warp_sums[kAuxLossFwdWarps];
+  const int warp_id = tid / kThreadsPerWarp;
+  const int lane_id = tid % kThreadsPerWarp;
+
+  CompType wsum = warp_allreduce_sum(thread_sum);
+  if (lane_id == 0) {
+    warp_sums[warp_id] = wsum;
+  }
+  __syncthreads();
+
+  if (warp_id == 0) {
+    CompType val = (lane_id < kAuxLossFwdWarps) ? warp_sums[lane_id] : CompType(0);
+    val = warp_allreduce_sum(val);
+    if (lane_id == 0) {
+      float c_coeff;
+      if constexpr (kGraphSafe) {
+        (void)total_num_tokens;
+        const float total_tokens = static_cast<float>(*total_num_tokens_ptr);
+        c_coeff = (static_cast<float>(num_experts) * coeff) / static_cast<float>(topk) /
+                  total_tokens / total_tokens;
+        if (blockIdx.x == 0) {
+          Coeff_buf[0] = c_coeff;
+        }
+      } else {
+        (void)total_num_tokens;
+        (void)total_num_tokens_ptr;
+        (void)num_experts;
+        (void)topk;
+        c_coeff = coeff;
+        if (blockIdx.x == 0) {
+          Coeff_buf[0] = c_coeff;
+        }
+      }
+      partial_sums[blockIdx.x] = static_cast<float>(val * c_coeff);
+    }
+  }
+}
+
+}  // namespace
 
 void populate_aux_loss_workspace_config(Tensor& workspace) {
   if (workspace.data.dptr == nullptr) {
@@ -42,63 +197,6 @@ void populate_aux_loss_workspace_config(Tensor& workspace) {
 void check_aux_loss_const_buffer(const Tensor& const_buf) {
   NVTE_CHECK(const_buf.data.dtype == DType::kFloat32 && const_buf.numel() >= 2,
              "Aux-loss constant buffer must contain at least two FP32 elements.");
-}
-
-template <typename DataType, typename IndexType>
-__global__ void fused_moe_aux_loss_forward_kernel(const DataType* probs,
-                                                  const IndexType* tokens_per_expert,
-                                                  int total_num_tokens, int num_rows, int num_cols,
-                                                  int topk, float coeff, float* Coeff_buf,
-                                                  float* partial_sums) {
-  // -----------------------------------------------------------------------
-  // 1) Write the CPU-computed coefficient into a device buffer to re-use in BWD
-  // -----------------------------------------------------------------------
-  if (threadIdx.x == 0 && blockIdx.x == 0) {
-    Coeff_buf[0] = coeff;
-  }
-
-  // -----------------------------------------------------------------------
-  // 2) Each CTA computes a partial dot-product:
-  //    Sigma_col ( Sigma_row probs[row, col] ) * tokens_per_expert[col]
-  // -----------------------------------------------------------------------
-  CompType thread_sum = CompType(0);
-
-  // Grid-stride over rows so that every row is processed exactly once.
-  // Each thread processes a subset of columns.
-  for (int64_t col = threadIdx.x; col < num_cols; col += blockDim.x) {
-    CompType col_sum = CompType(0);
-
-    // Accumulate probs over the rows assigned to this CTA (grid-stride).
-#pragma unroll 4
-    for (int64_t row = blockIdx.x; row < num_rows; row += gridDim.x) {
-      col_sum += CompType(probs[static_cast<int>(row) * num_cols + static_cast<int>(col)]);
-    }
-
-    // Multiply by the token count for this expert.
-    col_sum *= CompType(tokens_per_expert[col]);
-
-    // Accumulate the per-column contribution into the thread-local sum.
-    thread_sum += col_sum;
-  }
-
-  // -----------------------------------------------------------------------
-  // 3) Block-level reduction of thread_sum using warp_reduce_on_shmem
-  // -----------------------------------------------------------------------
-  extern __shared__ float shmem[];
-  CompType* shmem_block = reinterpret_cast<CompType*>(shmem);
-  shmem_block[threadIdx.x] = thread_sum;
-  __syncthreads();
-
-  const int warp_id = threadIdx.x / kThreadsPerWarp;
-  const int lane_id = threadIdx.x % kThreadsPerWarp;
-  if (warp_id == 0) {
-    CompType block_sum = warp_reduce_on_shmem<CompType, ReduceFuncType::SUM>(
-        shmem_block, static_cast<int>(blockDim.x), lane_id);
-    if (lane_id == 0) {
-      // Every CTA writes its own slot, including empty row partitions.
-      partial_sums[blockIdx.x] = static_cast<float>(block_sum * coeff);
-    }
-  }
 }
 
 // One full warp reads fixed, strided slices and combines them with a fixed tree.
@@ -120,9 +218,6 @@ __global__ void reduce_aux_loss_partials(const float* partial_sums, int num_part
   }
 }
 
-/* -------------------------------------------------------------------------
- *  Kernel launcher -- simplified (no cluster launch).
- * ------------------------------------------------------------------------- */
 template <typename DataType, typename IndexType>
 void fused_moe_aux_loss_forward_kernel_launcher(const DataType* probs,
                                                 const IndexType* tokens_per_expert,
@@ -139,22 +234,35 @@ void fused_moe_aux_loss_forward_kernel_launcher(const DataType* probs,
   NVTE_CHECK(num_cols % num_experts == 0, "Number of input columns (", num_cols,
              ") must be a multiple of number of experts (", num_experts, ").");
 
-  // Round up to a multiple of warp size for correct warp shuffles.
-  const int block_size = ((std::min(1024, num_cols) + static_cast<int>(kThreadsPerWarp) - 1) /
-                          static_cast<int>(kThreadsPerWarp)) *
-                         static_cast<int>(kThreadsPerWarp);
-  const int grid_size = aux_loss_reduction_blocks(num_rows);
-
-  // One CompType per thread in shared memory.
-  const size_t smem_size = block_size * sizeof(CompType);
-  check_shared_memory_capacity_num_experts(smem_size, num_cols);
+  const int kVec = select_aux_loss_vec_elts(probs, num_cols);
+  const int grid_size = select_aux_loss_fwd_grid_size(num_rows, num_cols, kVec);
+  const int col_threads = select_aux_loss_col_threads(num_cols / kVec);
 
   // The forward kernel scales each partial sum by C_coeff before the final reduction.
-  const float C_coeff = (num_experts * coeff) / topk / total_num_tokens / total_num_tokens;
-  fused_moe_aux_loss_forward_kernel<DataType, IndexType>
-      <<<grid_size, block_size, smem_size, stream>>>(probs, tokens_per_expert, total_num_tokens,
-                                                     num_rows, num_cols, topk, C_coeff, Coeff_buf,
-                                                     partial_sums);
+  const float C_coeff = (static_cast<float>(num_experts) * coeff) / static_cast<float>(topk) /
+                        static_cast<float>(total_num_tokens) / static_cast<float>(total_num_tokens);
+
+  auto launch_vec = [&](auto vec_tag) {
+    constexpr int kV = decltype(vec_tag)::value;
+    fused_moe_aux_loss_forward_vec_kernel<false, DataType, IndexType, kV>
+        <<<grid_size, kAuxLossFwdThreads, 0, stream>>>(
+            probs, tokens_per_expert, total_num_tokens, nullptr, num_experts, num_rows, num_cols,
+            topk, C_coeff, Coeff_buf, partial_sums, col_threads);
+  };
+  switch (kVec) {
+    case 8:
+      launch_vec(std::integral_constant<int, 8>{});
+      break;
+    case 4:
+      launch_vec(std::integral_constant<int, 4>{});
+      break;
+    case 2:
+      launch_vec(std::integral_constant<int, 2>{});
+      break;
+    default:
+      launch_vec(std::integral_constant<int, 1>{});
+      break;
+  }
   NVTE_CHECK_CUDA(cudaGetLastError());
 
   reduce_aux_loss_partials<DataType>
@@ -178,51 +286,6 @@ void fused_moe_aux_loss_forward(const Tensor& probs, const Tensor& tokens_per_ex
               reinterpret_cast<float*>(Coeff_buf.data.dptr), stream, partial_sums);););
 }
 
-/* -------------------------------------------------------------------------
- *  CUDA-graph-safe variant: total_num_tokens lives in a 0-dim int64 device
- *  tensor whose value can change between graph replays. Each CTA's reduction
- *  lane computes C_coeff directly from the device value. The first CTA also
- *  writes C_coeff into Coeff_buf[0] for backward.
- * ------------------------------------------------------------------------- */
-template <typename DataType, typename IndexType>
-__global__ void fused_moe_aux_loss_forward_kernel_graph_safe(
-    const DataType* probs, const IndexType* tokens_per_expert, const int64_t* total_num_tokens_ptr,
-    int num_experts, int num_rows, int num_cols, int topk, float coeff, float* Coeff_buf,
-    float* partial_sums) {
-  // Reduction body matches the scalar-input kernel above.
-  CompType thread_sum = CompType(0);
-  for (int64_t col = threadIdx.x; col < num_cols; col += blockDim.x) {
-    CompType col_sum = CompType(0);
-#pragma unroll 4
-    for (int64_t row = blockIdx.x; row < num_rows; row += gridDim.x) {
-      col_sum += CompType(probs[static_cast<int>(row) * num_cols + static_cast<int>(col)]);
-    }
-    col_sum *= CompType(tokens_per_expert[col]);
-    thread_sum += col_sum;
-  }
-
-  extern __shared__ float shmem[];
-  CompType* shmem_block = reinterpret_cast<CompType*>(shmem);
-  shmem_block[threadIdx.x] = thread_sum;
-  __syncthreads();
-
-  const int warp_id = threadIdx.x / kThreadsPerWarp;
-  const int lane_id = threadIdx.x % kThreadsPerWarp;
-  if (warp_id == 0) {
-    CompType block_sum = warp_reduce_on_shmem<CompType, ReduceFuncType::SUM>(
-        shmem_block, static_cast<int>(blockDim.x), lane_id);
-    if (lane_id == 0) {
-      const float total_num_tokens = static_cast<float>(*total_num_tokens_ptr);
-      const float C_coeff = (static_cast<float>(num_experts) * coeff) / static_cast<float>(topk) /
-                            total_num_tokens / total_num_tokens;
-      if (blockIdx.x == 0) {
-        Coeff_buf[0] = C_coeff;
-      }
-      partial_sums[blockIdx.x] = static_cast<float>(block_sum * C_coeff);
-    }
-  }
-}
-
 template <typename DataType, typename IndexType>
 void fused_moe_aux_loss_forward_kernel_launcher_graph_safe(
     const DataType* probs, const IndexType* tokens_per_expert, const int64_t* total_num_tokens_dev,
@@ -236,18 +299,31 @@ void fused_moe_aux_loss_forward_kernel_launcher_graph_safe(
   NVTE_CHECK(num_cols % num_experts == 0, "Number of input columns (", num_cols,
              ") must be a multiple of number of experts (", num_experts, ").");
 
-  const int block_size = ((std::min(1024, num_cols) + static_cast<int>(kThreadsPerWarp) - 1) /
-                          static_cast<int>(kThreadsPerWarp)) *
-                         static_cast<int>(kThreadsPerWarp);
-  const int grid_size = aux_loss_reduction_blocks(num_rows);
-  const size_t smem_size = block_size * sizeof(CompType);
-  check_shared_memory_capacity_num_experts(smem_size, num_cols);
+  const int kVec = select_aux_loss_vec_elts(probs, num_cols);
+  const int grid_size = select_aux_loss_fwd_grid_size(num_rows, num_cols, kVec);
+  const int col_threads = select_aux_loss_col_threads(num_cols / kVec);
 
-  // The main kernel refreshes Coeff_buf[0] for backward on every graph replay.
-  fused_moe_aux_loss_forward_kernel_graph_safe<DataType, IndexType>
-      <<<grid_size, block_size, smem_size, stream>>>(probs, tokens_per_expert, total_num_tokens_dev,
-                                                     num_experts, num_rows, num_cols, topk, coeff,
-                                                     Coeff_buf, partial_sums);
+  auto launch_vec = [&](auto vec_tag) {
+    constexpr int kV = decltype(vec_tag)::value;
+    fused_moe_aux_loss_forward_vec_kernel<true, DataType, IndexType, kV>
+        <<<grid_size, kAuxLossFwdThreads, 0, stream>>>(
+            probs, tokens_per_expert, 0, total_num_tokens_dev, num_experts, num_rows, num_cols,
+            topk, coeff, Coeff_buf, partial_sums, col_threads);
+  };
+  switch (kVec) {
+    case 8:
+      launch_vec(std::integral_constant<int, 8>{});
+      break;
+    case 4:
+      launch_vec(std::integral_constant<int, 4>{});
+      break;
+    case 2:
+      launch_vec(std::integral_constant<int, 2>{});
+      break;
+    default:
+      launch_vec(std::integral_constant<int, 1>{});
+      break;
+  }
   NVTE_CHECK_CUDA(cudaGetLastError());
 
   reduce_aux_loss_partials<DataType>
@@ -277,25 +353,84 @@ void fused_moe_aux_loss_forward_graph_safe(const Tensor& probs, const Tensor& to
               reinterpret_cast<float*>(Coeff_buf.data.dptr), stream, partial_sums);););
 }
 
-template <typename DataType, typename IndexType>
-__global__ void fused_moe_aux_loss_backward_kernel(const float* Const_buf,
-                                                   const IndexType* tokens_per_expert, int num_rows,
-                                                   int num_cols, DataType* grad_aux_loss,
-                                                   DataType* grad_probs) {
-  int64_t global_warp_num = static_cast<int64_t>(gridDim.x) * blockDim.x / kThreadsPerWarp;
-  int64_t global_warp_id =
-      (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / kThreadsPerWarp;
-  int lane_id = threadIdx.x % kThreadsPerWarp;
+template <typename DataType, typename IndexType, int kVec>
+__global__ void __launch_bounds__(kAuxLossBwdThreads)
+    fused_moe_aux_loss_backward_vec_kernel(const float* __restrict__ Const_buf,
+                                           const IndexType* __restrict__ tokens_per_expert,
+                                           int num_rows, int num_cols,
+                                           DataType* __restrict__ grad_aux_loss,
+                                           DataType* __restrict__ grad_probs) {
+  const CompType c_coeff = Const_buf[0];
+  const CompType grad_val = static_cast<CompType>(grad_aux_loss[0]);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid / kThreadsPerWarp;
+  const int lane_id = tid % kThreadsPerWarp;
 
-  // Loop: for all positions in each row
-  for (int64_t i = lane_id; i < num_cols; i += kThreadsPerWarp) {
-    float C_coeff = Const_buf[0];
-    CompType tokens_per_expert_i = static_cast<CompType>(tokens_per_expert[i]);
-    CompType grad_aux_loss_value = static_cast<CompType>(grad_aux_loss[0]);
-    // Loop: for all rows
-    for (int64_t j = global_warp_id; j < num_rows; j += global_warp_num) {
-      grad_probs[static_cast<int>(j) * num_cols + static_cast<int>(i)] =
-          C_coeff * tokens_per_expert_i * grad_aux_loss_value;
+  const int64_t rows_per_cta =
+      (static_cast<int64_t>(num_rows) + static_cast<int64_t>(gridDim.x) - 1) /
+      static_cast<int64_t>(gridDim.x);
+  const int64_t row_begin = static_cast<int64_t>(blockIdx.x) * rows_per_cta;
+  const int64_t row_end = (row_begin + rows_per_cta < static_cast<int64_t>(num_rows))
+                              ? (row_begin + rows_per_cta)
+                              : static_cast<int64_t>(num_rows);
+  if (row_begin >= row_end) return;
+
+  if constexpr (kVec == 0) {
+    // Single-column fast path: every element is identical, so stream flat vectorized stores.
+    const DataType val =
+        static_cast<DataType>((c_coeff * static_cast<CompType>(tokens_per_expert[0])) * grad_val);
+    const size_t total_elts = static_cast<size_t>(num_rows);
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(grad_probs);
+    const size_t global_tid = static_cast<size_t>(blockIdx.x) * kAuxLossBwdThreads + tid;
+    const size_t stride = static_cast<size_t>(gridDim.x) * kAuxLossBwdThreads;
+    if ((addr & 15) == 0) {
+      constexpr size_t kFlatVec = 16 / sizeof(DataType);
+      const size_t n_vecs = total_elts / kFlatVec;
+      using VecT = Vec<DataType, kFlatVec>;
+      VecT v;
+#pragma unroll
+      for (size_t e = 0; e < kFlatVec; ++e) v.data.elt[e] = val;
+      for (size_t i = global_tid; i < n_vecs; i += stride) {
+        v.store_to(grad_probs + i * kFlatVec);
+      }
+      const size_t tail_start = n_vecs * kFlatVec;
+      if (tail_start + global_tid < total_elts) {
+        grad_probs[tail_start + global_tid] = val;
+      }
+    } else {
+      for (size_t i = global_tid; i < total_elts; i += stride) {
+        grad_probs[i] = val;
+      }
+    }
+  } else {
+    constexpr int kColTile = 2048;
+    using VecT = Vec<DataType, kVec>;
+    __shared__ alignas(16) DataType smem_row[kColTile];
+
+    const int64_t num_cols64 = static_cast<int64_t>(num_cols);
+    for (int64_t col_base = 0; col_base < num_cols64; col_base += kColTile) {
+      const int64_t rem = num_cols64 - col_base;
+      const int tile_cols = static_cast<int>((rem < kColTile) ? rem : kColTile);
+      for (int c = tid; c < tile_cols; c += kAuxLossBwdThreads) {
+        smem_row[c] = static_cast<DataType>(
+            (c_coeff * static_cast<CompType>(tokens_per_expert[col_base + c])) * grad_val);
+      }
+      __syncthreads();
+
+      const int vecs_per_tile = tile_cols / kVec;
+      for (int64_t row = row_begin + warp_id; row < row_end; row += kAuxLossBwdWarps) {
+        DataType* row_out =
+            grad_probs + static_cast<size_t>(row) * num_cols + static_cast<size_t>(col_base);
+        for (int v = lane_id; v < vecs_per_tile; v += kThreadsPerWarp) {
+          VecT out_vec;
+          out_vec.load_from(&smem_row[v * kVec]);
+          out_vec.store_to(row_out + v * kVec);
+        }
+      }
+
+      if (col_base + static_cast<int64_t>(kColTile) < num_cols64) {
+        __syncthreads();
+      }
     }
   }
 }
@@ -308,11 +443,41 @@ void fused_moe_aux_loss_backward_kernel_launcher(const float* Const_buf,
   NVTE_CHECK(static_cast<int64_t>(num_rows) * num_cols <= INT_MAX,
              "num_rows * num_cols exceeds INT_MAX (kernel uses int offsets), got ",
              static_cast<int64_t>(num_rows) * num_cols);
-  // Meta data for the kernel
-  int block_size = 256;
-  int grid_size = (static_cast<int64_t>(num_rows) + block_size - 1) / block_size;
-  fused_moe_aux_loss_backward_kernel<DataType, IndexType><<<grid_size, block_size, 0, stream>>>(
-      Const_buf, tokens_per_expert, num_rows, num_cols, grad_aux_loss, grad_probs);
+  if (num_rows == 0 || num_cols == 0) return;
+
+  const size_t max_blocks = 8 * static_cast<size_t>(cuda::sm_count());
+  auto launch_vec = [&](auto vec_tag) {
+    constexpr int kV = decltype(vec_tag)::value;
+    const size_t blocks_needed =
+        (kV == 0)
+            ? DIVUP(static_cast<size_t>(num_rows) / 8 + 1, static_cast<size_t>(kAuxLossBwdThreads))
+            : DIVUP(static_cast<size_t>(num_rows), static_cast<size_t>(kAuxLossBwdWarps));
+    const int grid_size =
+        static_cast<int>(std::max<size_t>(1, std::min(blocks_needed, max_blocks)));
+    fused_moe_aux_loss_backward_vec_kernel<DataType, IndexType, kV>
+        <<<grid_size, kAuxLossBwdThreads, 0, stream>>>(Const_buf, tokens_per_expert, num_rows,
+                                                       num_cols, grad_aux_loss, grad_probs);
+  };
+
+  if (num_cols == 1) {
+    launch_vec(std::integral_constant<int, 0>{});
+  } else {
+    const int kVec = select_aux_loss_vec_elts(grad_probs, num_cols);
+    switch (kVec) {
+      case 8:
+        launch_vec(std::integral_constant<int, 8>{});
+        break;
+      case 4:
+        launch_vec(std::integral_constant<int, 4>{});
+        break;
+      case 2:
+        launch_vec(std::integral_constant<int, 2>{});
+        break;
+      default:
+        launch_vec(std::integral_constant<int, 1>{});
+        break;
+    }
+  }
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 

@@ -1551,6 +1551,54 @@ def test_fused_moe_aux_loss_largest_accepted_shape(path):
         pytest.skip("Could not allocate the BF16 input/output tensor")
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "num_rows,num_experts,expert_multiplier", [(33, 1, 1), (129, 5, 1), (129, 2056, 1)]
+)
+@pytest.mark.parametrize("unaligned", [False, True])
+def test_fused_moe_aux_loss_unaligned_and_wide(
+    dtype, num_rows, num_experts, expert_multiplier, unaligned
+):
+    """Vectorized forward/backward handle unaligned contiguous views and wide column tiles."""
+    num_cols = num_experts * expert_multiplier
+    if unaligned:
+        raw = torch.randn(num_rows * num_cols + 1, device="cuda", dtype=dtype)
+        probs = raw[1:].view(num_rows, num_cols).detach().requires_grad_(True)
+        assert probs.is_contiguous() and probs.data_ptr() % 16 != 0
+    else:
+        probs = torch.randn(num_rows, num_cols, device="cuda", dtype=dtype, requires_grad=True)
+    tokens_per_expert = torch.randint(1, 50, (num_cols,), device="cuda", dtype=torch.int32)
+    grad_out = torch.tensor(1.5, device="cuda", dtype=dtype)
+    topk, coeff = 2, 0.01
+
+    ref_probs = probs.detach().float().requires_grad_(True)
+    ref_loss = aux_loss_pytorch(ref_probs, tokens_per_expert, num_rows, topk, num_experts, coeff)
+    ref_loss.backward(grad_out.float())
+
+    atol, rtol = _get_tolerances(dtype, num_cols)
+    for total in (num_rows, torch.tensor(num_rows, device="cuda", dtype=torch.int64)):
+        probs.grad = None
+        loss = fused_moe_aux_loss(probs, tokens_per_expert, total, num_experts, topk, coeff)
+        loss.backward(grad_out)
+        torch.testing.assert_close(loss.float(), ref_loss, atol=atol, rtol=rtol)
+        torch.testing.assert_close(probs.grad.float(), ref_probs.grad, atol=atol, rtol=rtol)
+
+
+def test_fused_moe_aux_loss_backward_zero_rows():
+    """Backward kernel must not launch a zero-block grid when num_rows is zero."""
+    const_buf = torch.tensor([0.1, 0.0], device="cuda", dtype=torch.float32)
+    tokens_per_expert = torch.ones(16, device="cuda", dtype=torch.int32)
+    grad_aux_loss = torch.ones((), device="cuda", dtype=torch.bfloat16)
+    grad_probs = tex.fused_moe_aux_loss_bwd(
+        Const_buf=const_buf,
+        tokens_per_expert=tokens_per_expert,
+        num_rows=0,
+        num_cols=16,
+        grad_aux_loss=grad_aux_loss,
+    )
+    assert grad_probs.shape == (0, 16) and grad_probs.dtype == torch.bfloat16
+
+
 def _moe_aux_loss_determinism_inputs(
     dtype, num_tokens, num_experts, expert_multiplier, token_count_dtype
 ):
