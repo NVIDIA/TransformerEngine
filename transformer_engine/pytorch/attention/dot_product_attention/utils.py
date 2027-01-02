@@ -2524,6 +2524,10 @@ def get_full_cu_seqlens(
         # torch.is_inference_mode_enabled(), part of the cache key, graph-breaks, and the
         # cache only saves one arange.
         return _get_cu_seqlens(batch_size, max_seqlen, device)
+    if torch.cuda.is_current_stream_capturing():
+        # A tensor created during CUDA graph capture has no valid data before the first replay,
+        # so other callers must not find it in the cache.
+        return _get_cu_seqlens(batch_size, max_seqlen, device)
 
     is_inference = torch.is_inference_mode_enabled()
     cu_seqlens_cache_key = (batch_size, max_seqlen, device, is_inference)
