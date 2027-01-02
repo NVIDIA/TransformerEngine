@@ -1197,12 +1197,14 @@ class MultiheadAttention(torch.nn.Module):
                 inference_params.get_seqlens_pre_step() if inference_params is not None else None
             )
 
-            if pad_between_seqs:
-                rotary_pos_cu_seq_lens_q = cu_seqlens_q_padded
-                rotary_pos_cu_seq_lens_kv = cu_seqlens_kv_padded
-            else:
-                rotary_pos_cu_seq_lens_q = cu_seqlens_q
-                rotary_pos_cu_seq_lens_kv = cu_seqlens_kv
+            rotary_pos_cu_seq_lens_q = cu_seqlens_q
+            rotary_pos_cu_seq_lens_kv = cu_seqlens_kv
+            # None means that DotProductAttention infers the padding from the padded offsets
+            if pad_between_seqs or pad_between_seqs is None:
+                if cu_seqlens_q_padded is not None:
+                    rotary_pos_cu_seq_lens_q = cu_seqlens_q_padded
+                if cu_seqlens_kv_padded is not None:
+                    rotary_pos_cu_seq_lens_kv = cu_seqlens_kv_padded
 
             query_layer = apply_rotary_pos_emb(
                 query_layer,
