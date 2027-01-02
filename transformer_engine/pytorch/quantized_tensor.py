@@ -1099,6 +1099,15 @@ class QuantizedTensor(torch.Tensor):
                     return func(t)
             return False  # Or error out?
 
+        # Protect the buffers of the quantized tensor. The generic in-place path below would
+        # record the stream on a dequantized temporary.
+        if func == torch.ops.aten.record_stream.default:
+            tensor, stream = args
+            for value in tensor.get_metadata().values():
+                if isinstance(value, torch.Tensor) and value.is_cuda:
+                    value.record_stream(stream)
+            return None
+
         # Pass through registered custom ops without unwrapping
         if func in _quantized_tensor_passthrough_ops:
             if kwargs is None:
