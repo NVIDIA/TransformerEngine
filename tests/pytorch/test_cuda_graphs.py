@@ -11,11 +11,14 @@ import weakref
 import torch
 from transformer_engine.pytorch import (
     DotProductAttention,
+    DType,
+    Float8CurrentScalingQuantizer,
     GroupedLinear,
     LayerNormLinear,
     LayerNormMLP,
     Linear,
     MultiheadAttention,
+    MXFP8Quantizer,
     TransformerLayer,
     autocast,
     quantized_model_init,
@@ -1181,6 +1184,37 @@ def test_graphed_delayed_wgrad_preserves_main_grad(with_order):
             )
     finally:
         graphed.reset()
+
+
+@pytest.mark.skipif(not fp8_available, reason="FP8 is not available")
+@pytest.mark.parametrize("quantization", ["float8_current_scaling", "mxfp8"])
+def test_make_graphed_callables_with_quantized_input(quantization: str) -> None:
+    """Graph replay must read the data of a new quantized input."""
+    if quantization == "mxfp8" and not mxfp8_available:
+        pytest.skip("MXFP8 is not available")
+    reset_rng_states()
+    if quantization == "mxfp8":
+        fp8_recipe = recipe.MXFP8BlockScaling()
+        quantizer = MXFP8Quantizer(DType.kFloat8E4M3)
+    else:
+        fp8_recipe = recipe.Float8CurrentScaling()
+        quantizer = Float8CurrentScalingQuantizer(DType.kFloat8E4M3, device="cuda")
+    model = Linear(128, 128, device="cuda")
+    inputs = [quantizer(torch.randn(128, 128, device="cuda")) for _ in range(3)]
+    expected = []
+    for x in inputs:
+        with autocast(enabled=True, recipe=fp8_recipe):
+            expected.append(model(x).detach().clone())
+
+    sample = quantizer(torch.randn(128, 128, device="cuda"))
+    model = make_graphed_callables(model, (sample,), enabled=True, recipe=fp8_recipe)
+    try:
+        for x, y_ref in zip(inputs, expected):
+            with autocast(enabled=True, recipe=fp8_recipe):
+                y = model(x)
+            torch.testing.assert_close(y, y_ref, rtol=0, atol=0)
+    finally:
+        reset_graphs(model)
 
 
 def test_make_graphed_callables_returns_owned_parameter_grads() -> None:

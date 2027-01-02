@@ -28,6 +28,7 @@ from .module.base import TransformerEngineBaseModule
 from .ops.op import BasicOperation
 from .ops import Sequential
 from .ops.fuser import OperationFuser
+from .quantized_tensor import QuantizedTensor
 from .utils import make_weak_ref
 
 __all__ = ["make_graphed_callables"]
@@ -1105,9 +1106,11 @@ def _make_graphed_callables(
                 ctx.cuda_graph_event = cuda_graph_event
                 # Copy values from new tensors into static tensors
                 for i in range(len_user_args):
-                    if (
-                        isinstance(static_input_surface[i], torch.Tensor)
-                        and static_input_surface[i].data_ptr() != inputs[i].data_ptr()
+                    # data_ptr() is 0 for all quantized tensors, so compare the objects
+                    if isinstance(static_input_surface[i], torch.Tensor) and (
+                        static_input_surface[i] is not inputs[i]
+                        if isinstance(static_input_surface[i], QuantizedTensor)
+                        else static_input_surface[i].data_ptr() != inputs[i].data_ptr()
                     ):
                         static_input_surface[i].copy_(inputs[i])
 
