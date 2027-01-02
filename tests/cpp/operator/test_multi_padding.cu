@@ -147,16 +147,18 @@ void performMultiBatchAndEmptyTest() {
   const DType itype = TypeInfo<InputType>::dtype;
   const DType otype = TypeInfo<OutputType>::dtype;
 
-  // Mix >64 tensors (exercises multiple kernel launches) with empty and unaligned widths.
+  // Exercise >64 nonempty tensors on BOTH the vec16 and generic paths (crossing the 64-tensor
+  // batch flush boundary in each), plus empty tensors and a wide unaligned row.
   std::vector<std::pair<size_t, size_t>> tensor_dims;
+  tensor_dims.emplace_back(3, 65537);
   for (size_t i = 0; i < 70; ++i) {
-    if (i % 10 == 0) {
-      tensor_dims.emplace_back(0, 128);
-    } else if (i % 7 == 0) {
-      tensor_dims.emplace_back(17 + (i % 9), 129);
-    } else {
-      tensor_dims.emplace_back(33 + (i % 64), 128);
-    }
+    tensor_dims.emplace_back(17 + (i % 9), (i % 5 == 0) ? 129 : 257);
+  }
+  for (size_t i = 0; i < 70; ++i) {
+    tensor_dims.emplace_back(33 + (i % 64), 128);
+  }
+  for (size_t i = 0; i < 7; ++i) {
+    tensor_dims.emplace_back(0, 128);
   }
   const size_t num_tensors = tensor_dims.size();
   constexpr int align = 16;

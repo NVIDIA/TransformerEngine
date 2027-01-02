@@ -37,6 +37,8 @@ struct MultiPaddingArgs {
   int target_rows_list[kMaxTensorsPerKernel];
   // Input matrix widths in elements
   int row_length_list[kMaxTensorsPerKernel];
+  // Per-tensor byte chunk size for splitting wide low-row tensors in generic path (0 = whole row)
+  int chunk_bytes_list[kMaxTensorsPerKernel];
   // Prefix sum (with leading zero) of CUDA blocks needed for each tensor
   int block_range[kMaxTensorsPerKernel + 1];
   // Number of tensors being processed by kernel
@@ -212,6 +214,10 @@ __global__ void __launch_bounds__(kPaddingThreadsPerBlock)
   const size_t row_bytes = static_cast<size_t>(args.row_length_list[tensor_id]) * sizeof(Type);
 
   const int copy_rows = kUnpad ? target_rows : ((num_rows < target_rows) ? num_rows : target_rows);
+  const int chunk_bytes = args.chunk_bytes_list[tensor_id];
+  const size_t chunk_sz = (chunk_bytes > 0) ? static_cast<size_t>(chunk_bytes) : row_bytes;
+  const size_t chunks_per_row = (chunk_bytes > 0) ? ((row_bytes + chunk_sz - 1) / chunk_sz) : 1;
+  const size_t total_work = static_cast<size_t>(target_rows) * chunks_per_row;
 
   const int global_warp = local_bid * kPaddingWarpsPerBlock + warp_id;
   const int total_warps =
@@ -220,12 +226,18 @@ __global__ void __launch_bounds__(kPaddingThreadsPerBlock)
   const unsigned char* in_base = reinterpret_cast<const unsigned char*>(args.input_list[tensor_id]);
   unsigned char* out_base = reinterpret_cast<unsigned char*>(args.output_list[tensor_id]);
 
-  for (int row = global_warp; row < target_rows; row += total_warps) {
-    const size_t row_offset = static_cast<size_t>(row) * row_bytes;
-    if (row < copy_rows) {
-      copy_bytes_warp(out_base + row_offset, in_base + row_offset, row_bytes, lane_id);
+  for (size_t idx = static_cast<size_t>(global_warp); idx < total_work;
+       idx += static_cast<size_t>(total_warps)) {
+    const size_t row = (chunks_per_row == 1) ? idx : (idx / chunks_per_row);
+    const size_t byte_off = (chunks_per_row == 1) ? 0 : ((idx % chunks_per_row) * chunk_sz);
+    const size_t len = (chunks_per_row == 1)
+                           ? row_bytes
+                           : ((byte_off + chunk_sz < row_bytes) ? chunk_sz : (row_bytes - byte_off));
+    const size_t row_offset = row * row_bytes + byte_off;
+    if (static_cast<int>(row) < copy_rows) {
+      copy_bytes_warp(out_base + row_offset, in_base + row_offset, len, lane_id);
     } else if constexpr (!kUnpad) {
-      zero_bytes_warp(out_base + row_offset, row_bytes, lane_id);
+      zero_bytes_warp(out_base + row_offset, len, lane_id);
     }
   }
 }
@@ -293,13 +305,27 @@ void launch_multi_padding(const std::vector<Tensor*>& input_list,
     dst_args.num_rows_list[pos] = num_rows;
     dst_args.target_rows_list[pos] = target_rows;
     dst_args.row_length_list[pos] = row_length;
+    dst_args.chunk_bytes_list[pos] = 0;
 
     int num_blocks = 0;
     if (is_vec16) {
       const size_t total_vecs = static_cast<size_t>(target_rows) * (row_bytes >> 4);
       num_blocks = static_cast<int>((total_vecs + kVecsPerBlock - 1) / kVecsPerBlock);
     } else {
-      num_blocks = (target_rows + kPaddingWarpsPerBlock - 1) / kPaddingWarpsPerBlock;
+      constexpr size_t kMinRowChunkBytes = 512;  // 1 coalesced 16B warp pass (32 * 16B)
+      constexpr size_t kTargetWideRowWarps =
+          static_cast<size_t>(kPaddingWarpsPerBlock) * 64;  // 512 warps
+      size_t chunk_bytes = row_bytes;
+      if (target_rows < static_cast<int>(kTargetWideRowWarps) && row_bytes > kMinRowChunkBytes) {
+        chunk_bytes = std::max(kMinRowChunkBytes, (row_bytes + kTargetWideRowWarps - 1) /
+                                                      kTargetWideRowWarps);
+        chunk_bytes = (chunk_bytes + 15) & ~size_t{15};
+        dst_args.chunk_bytes_list[pos] = static_cast<int>(chunk_bytes);
+      }
+      const size_t chunks_per_row = (row_bytes + chunk_bytes - 1) / chunk_bytes;
+      const size_t total_work = static_cast<size_t>(target_rows) * chunks_per_row;
+      num_blocks =
+          static_cast<int>((total_work + kPaddingWarpsPerBlock - 1) / kPaddingWarpsPerBlock);
     }
     dst_args.block_range[pos + 1] = dst_args.block_range[pos] + num_blocks;
     dst_args.num_tensors++;
