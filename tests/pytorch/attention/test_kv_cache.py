@@ -65,6 +65,8 @@ model_configs_infer = {
     #    test:             b, sq, hq, dqk,
     "infer_0": ModelConfig(4, 64, 16, 128, total_requests=8, max_ctx_len=16),
     "infer_1": ModelConfig(2, 66, 16, 256, num_gqa_groups=4, total_requests=6, max_ctx_len=16),
+    # more sequences than attention heads
+    "infer_2": ModelConfig(8, 64, 4, 64, total_requests=10, max_ctx_len=16),
 }
 
 qkv_formats = ["bshd", "sbhd", "thd"]
