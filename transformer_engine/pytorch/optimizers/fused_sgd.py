@@ -168,20 +168,20 @@ class FusedSGD(Optimizer):
             params (List): List of parameters.
         """
         momentums = []
-        first_run = True
+        first_runs = []
         for p in params:
             param_state = self.state[p]
             # torch.optim.SGD initializes momentum in the main loop, we have
             # to do it here, and track whether or not we've done so, so that
             # momentum application can be skipped in the main kernel.
             if "momentum_buffer" not in param_state:
-                first_run = True
+                first_runs.append(True)
                 buf = param_state["momentum_buffer"] = torch.zeros_like(p.data)
                 momentums.append(buf)
             else:
-                first_run = False
+                first_runs.append(False)
                 momentums.append(param_state["momentum_buffer"])
-        return momentums, first_run
+        return momentums, first_runs
 
     def step(self, closure=None):
         """Performs a single optimization step.
@@ -210,7 +210,8 @@ class FusedSGD(Optimizer):
             # 2. fp32, fp32, fp32, No
             # 3. fp16, fp32, fp32, Yes
 
-            first_runs = [True, True]
+            # Per parameter: whether its momentum buffer is new
+            first_runs = [[], []]
 
             # I think a bit of code divergence in exchange for naming clarity is worthwhile
             if explicit_master_params:
@@ -292,22 +293,27 @@ class FusedSGD(Optimizer):
                     [fp32_grads, fp32_params, fp32_momentums],
                 ]
 
-            for _, (launch_set, first_run) in enumerate(zip(launch_sets, first_runs)):
+            for launch_set, first_run_flags in zip(launch_sets, first_runs):
                 assert len(launch_set[0]) == len(launch_set[1])
                 assert len(launch_set[0]) == len(launch_set[2])
-                multi_tensor_applier(
-                    self.multi_tensor_sgd,
-                    self._dummy_overflow_buf,
-                    launch_set,
-                    weight_decay,
-                    momentum,
-                    dampening,
-                    group["lr"],
-                    nesterov,
-                    first_run,
-                    self.wd_after_momentum,
-                    1.0 / self.most_recent_scale,
-                )
+                # The kernel has one first_run flag for all tensors of a call
+                for first_run in (True, False):
+                    ids = [i for i, flag in enumerate(first_run_flags) if flag == first_run]
+                    if not ids:
+                        continue
+                    multi_tensor_applier(
+                        self.multi_tensor_sgd,
+                        self._dummy_overflow_buf,
+                        [[tensors[i] for i in ids] for tensors in launch_set],
+                        weight_decay,
+                        momentum,
+                        dampening,
+                        group["lr"],
+                        nesterov,
+                        first_run,
+                        self.wd_after_momentum,
+                        1.0 / self.most_recent_scale,
+                    )
 
         self.most_recent_scale = 1.0
         self.scale_set_by_backward = False

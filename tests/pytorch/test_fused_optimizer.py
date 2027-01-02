@@ -1322,6 +1322,20 @@ class TestFusedSGD(TestFusedOptimizer):
 
         torch.testing.assert_close(ref_param, tst_param)
 
+    def test_first_grad_in_later_step(self):
+        """Each parameter initializes its momentum in the step of its first gradient."""
+        tensors = [torch.rand(64, device="cuda") for _ in range(2)]
+        ref_param, tst_param, ref_optim, tst_optim = self.gen_param_optim(tensors, self.options)
+
+        for step in range(4):
+            self.gen_grad(ref_param, tst_param)
+            if step < 2:
+                ref_param[1].grad = None
+                tst_param[1].grad = None
+            ref_optim.step()
+            tst_optim.step()
+            torch.testing.assert_close(ref_param, tst_param)
+
 
 class Model(torch.nn.Module):
     def __init__(self):
