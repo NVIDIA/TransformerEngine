@@ -89,6 +89,99 @@ def test_fused_transpose_swizzle(src_format, S, B, H, dims, rowwise, columnwise)
     _assert_same_scales(ref, out)
 
 
+def _copy_preserve_layout(tensors, src_format, raw_r_shape, raw_c_shape, view_kind):
+    """Clone MXFP8Tensor wrappers while preserving strided or unaligned scale layouts."""
+    out = []
+    for t in tensors:
+        c = copy.copy(t)
+        rs = t._rowwise_scale_inv
+        if rs is not None:
+            if view_kind == "strided":
+                raw = torch.empty(raw_r_shape, dtype=torch.uint8, device=rs.device)
+                v = raw[:, ::2, :, 3 : 3 + 6] if src_format == "bshd" else raw[::2, :, :, 3 : 3 + 6]
+                v.copy_(rs)
+                assert not v.is_contiguous()
+            else:
+                raw = torch.empty(rs.numel() + 16, dtype=torch.uint8, device=rs.device)
+                v = raw[1 : 1 + rs.numel()].view(rs.shape)
+                v.copy_(rs)
+                assert v.is_contiguous() and v.data_ptr() % 4 == 1
+            c._rowwise_scale_inv = v
+        cs = t._columnwise_scale_inv
+        if cs is not None:
+            raw = torch.empty(raw_c_shape, dtype=torch.uint8, device=cs.device)
+            v = raw[:, ::2, :, 1 : 1 + 192] if src_format == "bshd" else raw[::2, :, :, 1 : 1 + 192]
+            v.copy_(cs)
+            assert not v.is_contiguous()
+            c._columnwise_scale_inv = v
+        out.append(c)
+    return out
+
+
+def test_fused_transpose_swizzle_edge_cases():
+    """Odd head counts, non-power-of-2 KP (DR=12), strided/unaligned views, and SC%4!=0."""
+    import transformer_engine_torch as tex
+
+    # 1. Odd head count with D=192 (u16_dr6) and D=384 (DR=12, KP=12, BLOCK_KT=4 > KP//4)
+    for src_format in ("sbhd", "bshd"):
+        for dims in ((192, 128, 384), (384, 384)):
+            tensors = _quantize(src_format, 256, 2, 7, dims)
+            assert fused.can_fuse_transpose_swizzle(tensors, src_format)
+            ref, out = _clone(tensors), _clone(tensors)
+            dpa_utils._mxfp8_transpose_swizzle_unfused(ref, src_format)
+            dpa_utils.mxfp8_transpose_swizzle(out, src_format)
+            _assert_same_scales(ref, out)
+
+    # 2. Columnwise-only with SC % 4 != 0 (S = 32, 64, 96 -> SC = 1, 2, 3, B*H*SC % 4 == 0)
+    for S in (32, 64, 96):
+        torch.manual_seed(S)
+        x = torch.randn((S, 2, 4, 128), device="cuda", dtype=torch.bfloat16)
+        q = MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3, rowwise=False, columnwise=True)
+        base = dpa_utils.mxfp8_quantize_only([(x, q)], "sbhd")[0]
+        SC = S // 32
+        cs_src = torch.randint(0, 256, (SC, 2, 4, 128), dtype=torch.uint8, device="cuda")
+        ref_t, out_t = copy.copy(base), copy.copy(base)
+        ref_t._rowwise_scale_inv = None
+        out_t._rowwise_scale_inv = None
+        ref_t._columnwise_scale_inv = cs_src.clone()
+        out_t._columnwise_scale_inv = cs_src.clone()
+        ref_t._with_gemm_swizzled_scales = False
+        out_t._with_gemm_swizzled_scales = False
+        assert fused.can_fuse_transpose_swizzle([out_t], "sbhd")
+        fused.fused_transpose_swizzle([out_t], "sbhd")
+        # Reference: permute (SC, B, H, D) -> (B*H*SC, D) and swizzle via TE's swizzle kernel.
+        mc_cs = cs_src.permute(1, 2, 0, 3).contiguous().view(2 * 4 * SC, 128)
+        ref_t._columnwise_scale_inv = mc_cs
+        tex.multi_tensor_swizzle_scales_for_gemm_unchecked_([ref_t], False, True)
+        ref_t._with_gemm_swizzled_scales = True
+        _assert_same_scales([ref_t], [out_t])
+
+    # 3. Strided and unaligned contiguous views (preserve layout on both ref and out)
+    for src_format in ("sbhd", "bshd"):
+        base_t = _quantize(src_format, 256, 2, 8, (192,), rowwise=True, columnwise=True)[0]
+        raw_r_shape = (2, 256, 8, 12) if src_format == "bshd" else (256, 2, 8, 12)
+        raw_c_shape = (2, 8, 8, 199) if src_format == "bshd" else (16, 2, 8, 199)
+        for view_kind in ("strided", "unaligned"):
+            rs_shape = (2, 128, 8, 6) if src_format == "bshd" else (128, 2, 8, 6)
+            cs_shape = (2, 4, 8, 192) if src_format == "bshd" else (8, 2, 8, 192)
+            proto = copy.copy(base_t)
+            proto._rowwise_scale_inv = torch.randint(
+                0, 256, rs_shape, dtype=torch.uint8, device="cuda"
+            )
+            proto._columnwise_scale_inv = torch.randint(
+                0, 256, cs_shape, dtype=torch.uint8, device="cuda"
+            )
+            proto._with_gemm_swizzled_scales = False
+            ref_t, out_t = (
+                _copy_preserve_layout([proto], src_format, raw_r_shape, raw_c_shape, view_kind)[0],
+                _copy_preserve_layout([proto], src_format, raw_r_shape, raw_c_shape, view_kind)[0],
+            )
+            assert fused.can_fuse_transpose_swizzle([out_t], src_format)
+            dpa_utils._mxfp8_transpose_swizzle_unfused([ref_t], src_format)
+            dpa_utils.mxfp8_transpose_swizzle([out_t], src_format)
+            _assert_same_scales([ref_t], [out_t])
+
+
 def test_fused_transpose_swizzle_fallback():
     """More than three tensors take the separate kernels."""
     tensors = _quantize("sbhd", 256, 1, 4, (64, 64, 64, 64))
