@@ -58,8 +58,9 @@ inline int select_aux_loss_fwd_grid_size(int num_rows, int num_cols, int kVec) {
   const int vecs_per_row = std::max(1, num_cols / kVec);
   const int col_threads = select_aux_loss_col_threads(vecs_per_row);
   const int row_threads = std::max(1, kAuxLossFwdThreads / col_threads);
-  const int row_blocks = std::max(1, DIVUP(num_rows, row_threads));
-  return std::min(aux_loss_reduction_blocks(num_rows), row_blocks);
+  const int64_t row_blocks =
+      std::max<int64_t>(1, DIVUP(static_cast<int64_t>(num_rows), static_cast<int64_t>(row_threads)));
+  return std::min(aux_loss_reduction_blocks(num_rows), static_cast<int>(row_blocks));
 }
 
 // Shared vectorized forward reduction body for host-scalar and graph-safe paths.
@@ -82,7 +83,7 @@ __global__ void __launch_bounds__(kAuxLossFwdThreads)
   const int ty = is_active ? (tid / col_threads) : 0;
   const int tx = is_active ? (tid - ty * col_threads) : 0;
 
-  const int vecs_per_row = num_cols / kVec;
+  const int64_t vecs_per_row = static_cast<int64_t>(num_cols) / kVec;
   const int64_t row_step = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(row_threads);
   const int64_t row_start =
       static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(row_threads) + ty;
@@ -94,8 +95,8 @@ __global__ void __launch_bounds__(kAuxLossFwdThreads)
   CompType thread_sum = CompType(0);
 
   if (is_active) {
-    for (int v = tx; v < vecs_per_row; v += col_threads) {
-      const int col = v * kVec;
+    for (int64_t v = tx; v < vecs_per_row; v += col_threads) {
+      const int64_t col = v * kVec;
       CompType tpe[kVec];
 #pragma unroll
       for (int e = 0; e < kVec; ++e) {
@@ -109,7 +110,7 @@ __global__ void __launch_bounds__(kAuxLossFwdThreads)
       }
 
       int64_t row = row_start;
-      const DataType* row_ptr = probs + static_cast<size_t>(row) * col_stride + col;
+      const DataType* row_ptr = probs + static_cast<size_t>(row) * col_stride + static_cast<size_t>(col);
       for (; row + row_step * 3 < total_rows; row += row_step * 4, row_ptr += ptr_step * 4) {
         VecT v0, v1, v2, v3;
         v0.load_from(row_ptr);
@@ -405,9 +406,10 @@ __global__ void __launch_bounds__(kAuxLossBwdThreads)
     using VecT = Vec<DataType, kVec>;
     __shared__ alignas(16) DataType smem_row[kColTile];
 
-    for (int col_base = 0; col_base < num_cols; col_base += kColTile) {
-      const int rem = num_cols - col_base;
-      const int tile_cols = (rem < kColTile) ? rem : kColTile;
+    const int64_t num_cols64 = static_cast<int64_t>(num_cols);
+    for (int64_t col_base = 0; col_base < num_cols64; col_base += kColTile) {
+      const int64_t rem = num_cols64 - col_base;
+      const int tile_cols = static_cast<int>((rem < kColTile) ? rem : kColTile);
       for (int c = tid; c < tile_cols; c += kAuxLossBwdThreads) {
         smem_row[c] = static_cast<DataType>(
             (c_coeff * static_cast<CompType>(tokens_per_expert[col_base + c])) * grad_val);
@@ -416,7 +418,8 @@ __global__ void __launch_bounds__(kAuxLossBwdThreads)
 
       const int vecs_per_tile = tile_cols / kVec;
       for (int64_t row = row_begin + warp_id; row < row_end; row += kAuxLossBwdWarps) {
-        DataType* row_out = grad_probs + static_cast<size_t>(row) * num_cols + col_base;
+        DataType* row_out =
+            grad_probs + static_cast<size_t>(row) * num_cols + static_cast<size_t>(col_base);
         for (int v = lane_id; v < vecs_per_tile; v += kThreadsPerWarp) {
           VecT out_vec;
           out_vec.load_from(&smem_row[v * kVec]);
@@ -424,7 +427,7 @@ __global__ void __launch_bounds__(kAuxLossBwdThreads)
         }
       }
 
-      if (col_base + kColTile < num_cols) {
+      if (col_base + static_cast<int64_t>(kColTile) < num_cols64) {
         __syncthreads();
       }
     }
