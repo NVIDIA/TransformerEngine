@@ -2759,7 +2759,11 @@ class FusedAttention(torch.nn.Module):
         # e.g. if q_format = bshd, and q.shape = [3, 1, 16, 64], we should have k.shape[0] =
         # v.shape[0] = q.shape[0], and cu_seqlens_q.shape = cu_seqlens_kv.shape = [4]
         if q_format in ["bshd", "sbhd"] or kv_format in ["bshd", "sbhd"]:
-            batch_size = query_layer.shape[0] if q_format == "bshd" else query_layer.shape[1]
+            # With KV caching q can be thd, which has no batch dimension
+            if q_format == "thd":
+                batch_size = key_layer.shape[0] if kv_format == "bshd" else key_layer.shape[1]
+            else:
+                batch_size = query_layer.shape[0] if q_format == "bshd" else query_layer.shape[1]
             cu_seqlens_q = cu_seqlens_q[: batch_size + 1]
             cu_seqlens_kv = cu_seqlens_kv[: batch_size + 1]
 
