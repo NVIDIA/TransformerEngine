@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from transformer_engine.pytorch import DotProductAttention, MultiheadAttention, TransformerLayer
+from transformer_engine.pytorch.attention import RotaryPositionEmbedding
 from transformer_engine.pytorch.attention.dot_product_attention import (
     dot_product_attention as dpa_module,
 )
@@ -300,6 +301,40 @@ def test_thd_mask_types_compose_with_existing_inter_sequence_padding():
         (value.grad, reference_value.grad),
     ):
         torch.testing.assert_close(actual_grad, reference_grad, atol=1.0e-3, rtol=1.0e-3)
+
+
+def test_mha_rope_infers_inter_sequence_padding():
+    """The default pad_between_seqs must give RoPE the same offsets as an explicit True."""
+    reset_rng_states()
+    hidden_size = NUM_HEADS * HEAD_DIM
+    cu_seqlens = _make_cu_seqlens((7, 3, 5, 4))
+    cu_seqlens_padded = torch.tensor((0, 9, 12, 19, 23), dtype=torch.int32, device="cuda")
+    attention = MultiheadAttention(
+        hidden_size,
+        NUM_HEADS,
+        attention_dropout=0.0,
+        qkv_format="thd",
+        attn_mask_type="padding",
+        params_dtype=torch.float16,
+    )
+    rotary_pos_emb = RotaryPositionEmbedding(HEAD_DIM)(max_seq_len=9).cuda()
+    hidden_states = torch.randn(23, hidden_size, dtype=torch.float16, device="cuda")
+
+    outputs = [
+        attention(
+            hidden_states,
+            rotary_pos_emb=rotary_pos_emb,
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_kv=cu_seqlens,
+            cu_seqlens_q_padded=cu_seqlens_padded,
+            cu_seqlens_kv_padded=cu_seqlens_padded,
+            max_seqlen_q=7,
+            max_seqlen_kv=7,
+            pad_between_seqs=pad_between_seqs,
+        )
+        for pad_between_seqs in (None, True)
+    ]
+    torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
 
 
 def test_thd_mask_types_support_cross_attention_and_per_policy_options():
